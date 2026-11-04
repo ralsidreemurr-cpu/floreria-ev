@@ -1,0 +1,79 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Mi cuenta - Florería Flowery</title>
+    <style>
+{% include 'productos/_estilo_cuenta.html' %}
+    </style>
+</head>
+<body>
+<div class="contenedor">
+    <div class="logo-wrap"><img src="{% static 'productos/img/CARAFLOWEY.png' %}" alt=""></div>
+    <h1>Mi cuenta</h1>
+
+    {% for m in messages %}
+        <div class="{% if m.tags == 'error' %}mensaje-error{% else %}mensaje{% endif %}">{{ m }}</div>
+    {% endfor %}
+
+    <form method="POST" action="{% url 'cuenta' %}" novalidate>
+        {% csrf_token %}
+        <input type="hidden" name="accion" value="perfil">
+        <div class="caja">
+            <h2>Datos personales</h2>
+            <p class="nota">Usuario: <strong>{{ user.username }}</strong></p>
+            <div class="fila">
+                <div>{% include 'productos/_campo.html' with campo=perfil_form.first_name %}</div>
+                <div>{% include 'productos/_campo.html' with campo=perfil_form.last_name %}</div>
+            </div>
+            {% include 'productos/_campo.html' with campo=perfil_form.email %}
+            {% include 'productos/_campo.html' with campo=perfil_form.telefono %}
+            {% include 'productos/_campo.html' with campo=perfil_form.direccion %}
+            {% include 'productos/_campo.html' with campo=perfil_form.comuna %}
+            <button type="submit" class="ancho">Guardar cambios</button>
+        </div>
+    </form>
+
+    <div class="caja">
+        <h2>Mi tarjeta</h2>
+        {% if cliente.tiene_tarjeta %}
+            <div class="tarjeta-guardada">
+                <div class="numero">{{ cliente.tarjeta_enmascarada }}</div>
+                <small>{{ cliente.tarjeta_marca }} · {{ cliente.tarjeta_titular }} · vence {{ cliente.tarjeta_vencimiento }}</small>
+            </div>
+            <form method="POST" action="{% url 'cuenta' %}">
+                {% csrf_token %}
+                <input type="hidden" name="accion" value="quitar_tarjeta">
+                <button type="submit" class="btn-peligro">Quitar tarjeta</button>
+            </form>
+            <h2 style="margin-top:22px;">Reemplazar tarjeta</h2>
+        {% else %}
+            <p class="nota">No tienes una tarjeta guardada.</p>
+        {% endif %}
+
+        <p class="nota">🔒 Solo guardamos los últimos 4 dígitos, la marca, el titular y el vencimiento. Nunca el número completo ni el CVV.</p>
+        <form method="POST" action="{% url 'cuenta' %}" novalidate>
+            {% csrf_token %}
+            <input type="hidden" name="accion" value="tarjeta">
+            {% include 'productos/_campo.html' with campo=tarjeta_form.numero_tarjeta %}
+            <div class="fila">
+                <div>{% include 'productos/_campo.html' with campo=tarjeta_form.titular_tarjeta %}</div>
+                <div>{% include 'productos/_campo.html' with campo=tarjeta_form.vencimiento %}</div>
+            </div>
+            <button type="submit" class="ancho">Guardar tarjeta</button>
+        </form>
+    </div>
+
+    <div class="enlaces">
+        <a href="{% url 'inicio' %}">← Volver a la tienda</a>
+        <form method="POST" action="{% url 'cerrar_sesion' %}">
+            {% csrf_token %}
+            <button type="submit" class="btn-peligro">Cerrar sesión</button>
+        </form>
+    </div>
+</div>
+{% include 'productos/_js_tarjeta.html' %}
+</body>
+</html>

@@ -1,0 +1,97 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Acceso administrador - Florería Flowery</title>
+    <style>
+        body {
+            font-family: 'Trebuchet MS', Arial, sans-serif;
+            background-color: #141420;
+            margin: 0;
+            padding: 0;
+            color: #f5f0dc;
+        }
+        .contenedor {
+            width: 90%;
+            max-width: 420px;
+            margin: 0 auto;
+            padding: 40px 0 60px;
+        }
+        .logo-wrap { text-align: center; }
+        .logo-wrap img { width: 90px; image-rendering: pixelated; }
+        h1 {
+            text-align: center;
+            color: #ffd34d;
+            text-shadow: 2px 2px 0 #3e2f0a;
+            margin: 5px 0 20px;
+        }
+        form {
+            background-color: #1f1f30;
+            border: 3px solid #3e2f0a;
+            border-radius: 8px;
+            padding: 24px;
+        }
+        label { display: block; font-weight: bold; margin-bottom: 6px; color: #ffd34d; font-size: 14px; }
+        input {
+            width: 100%;
+            box-sizing: border-box;
+            padding: 10px;
+            margin-bottom: 16px;
+            border-radius: 4px;
+            border: 2px solid #4a3a12;
+            background: #141420;
+            color: #f5f0dc;
+            font-size: 15px;
+        }
+        input:focus { outline: none; border-color: #ffd34d; }
+        button {
+            width: 100%;
+            background-color: #1a1a2e;
+            border: 3px solid #ffd34d;
+            color: #ffd34d;
+            font-weight: bold;
+            padding: 12px;
+            border-radius: 4px;
+            font-size: 15px;
+            cursor: pointer;
+        }
+        button:hover { background-color: #ffd34d; color: #1a1a2e; }
+        button:disabled { opacity: .6; cursor: wait; }
+        .error { background: #3a1f1f; border: 2px solid #e57373; color: #ffcdd2; padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; text-align: center; font-size: 14px; }
+        .mensaje { background: #2a3e2a; color: #8bc34a; padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; text-align: center; font-size: 14px; }
+        .volver { display: block; text-align: center; margin-top: 22px; color: #bbb; text-decoration: none; }
+        .volver:hover { text-decoration: underline; }
+    </style>
+</head>
+<body>
+<div class="contenedor">
+    <div class="logo-wrap">
+        <img src="{% static 'productos/img/CARAFLOWEY.png' %}" alt="">
+    </div>
+    <h1>Acceso administrador</h1>
+
+    {% for m in messages %}<div class="mensaje">{{ m }}</div>{% endfor %}
+    {% if siguiente %}<div class="mensaje">Inicia sesión para continuar.</div>{% endif %}
+
+    <form method="POST" action="{% url 'login_pagina' %}">
+        {% csrf_token %}
+        <input type="hidden" name="next" value="{{ siguiente }}">
+        {% if error %}<div class="error">{{ error }}</div>{% endif %}
+
+        <label for="username">Usuario</label>
+        <input type="text" id="username" name="username" value="{{ username }}" maxlength="150" autocomplete="username" required autofocus>
+
+        <label for="password">Contraseña</label>
+        <input type="password" id="password" name="password" maxlength="128" autocomplete="current-password" required>
+
+        <button type="submit" id="boton">Entrar</button>
+    </form>
+
+    <a href="{% url 'login_cliente' %}" class="volver">¿Eres cliente? Entra aquí</a>
+    <a href="{% url 'inicio' %}" class="volver" style="margin-top:10px;">← Volver a la página pública</a>
+</div>
+
+</body>
+</html>

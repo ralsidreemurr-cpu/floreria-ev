@@ -1,0 +1,18 @@
+<script>
+(function () {
+    var num = document.querySelector('[name=numero_tarjeta]');
+    var ven = document.querySelector('[name=vencimiento]');
+    if (num) {
+        num.addEventListener('input', function () {
+            var d = num.value.replace(/\D/g, '').slice(0, 19);
+            num.value = d.replace(/(.{4})/g, '$1 ').trim();
+        });
+    }
+    if (ven) {
+        ven.addEventListener('input', function () {
+            var d = ven.value.replace(/\D/g, '').slice(0, 4);
+            ven.value = d.length > 2 ? d.slice(0, 2) + '/' + d.slice(2) : d;
+        });
+    }
+})();
+</script>

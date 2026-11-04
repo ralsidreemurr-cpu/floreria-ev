@@ -1,0 +1,69 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Crear cuenta - Florería Flowery</title>
+    <style>
+{% include 'productos/_estilo_cuenta.html' %}
+    </style>
+</head>
+<body>
+<div class="contenedor">
+    <div class="logo-wrap"><img src="{% static 'productos/img/CARAFLOWEY.png' %}" alt=""></div>
+    <h1>Crear cuenta</h1>
+
+    <form method="POST" action="{% url 'registro' %}" novalidate>
+        {% csrf_token %}
+        {% if form.errors %}<div class="error">Revisa los campos marcados en rojo.</div>{% endif %}
+
+        <div class="caja">
+            <h2>Tu cuenta</h2>
+            {% include 'productos/_campo.html' with campo=form.username %}
+            {% include 'productos/_campo.html' with campo=form.email %}
+            <div class="fila">
+                <div>{% include 'productos/_campo.html' with campo=form.password1 %}</div>
+                <div>{% include 'productos/_campo.html' with campo=form.password2 %}</div>
+            </div>
+            <p class="nota">Mínimo 8 caracteres, que no sea muy común ni solo números.</p>
+        </div>
+
+        <div class="caja">
+            <h2>Datos personales</h2>
+            <div class="fila">
+                <div>{% include 'productos/_campo.html' with campo=form.first_name %}</div>
+                <div>{% include 'productos/_campo.html' with campo=form.last_name %}</div>
+            </div>
+            {% include 'productos/_campo.html' with campo=form.telefono %}
+        </div>
+
+        <div class="caja">
+            <h2>Dirección de despacho</h2>
+            {% include 'productos/_campo.html' with campo=form.direccion %}
+            {% include 'productos/_campo.html' with campo=form.comuna %}
+        </div>
+
+        <div class="caja">
+            <h2>Tarjeta (opcional)</h2>
+            <p class="nota">🔒 Por seguridad <strong>solo guardamos los últimos 4 dígitos</strong>, la marca, el titular y el vencimiento.
+               El número completo no se guarda y nunca pedimos el código de seguridad (CVV).
+               Si completas un dato de la tarjeta, completa los tres.</p>
+            {% include 'productos/_campo.html' with campo=form.numero_tarjeta %}
+            <div class="fila">
+                <div>{% include 'productos/_campo.html' with campo=form.titular_tarjeta %}</div>
+                <div>{% include 'productos/_campo.html' with campo=form.vencimiento %}</div>
+            </div>
+        </div>
+
+        <button type="submit" class="ancho">Crear mi cuenta</button>
+    </form>
+
+    <div class="enlaces">
+        <a href="{% url 'login_cliente' %}">¿Ya tienes cuenta? Inicia sesión</a>
+        <a href="{% url 'inicio' %}">← Volver a la tienda</a>
+    </div>
+</div>
+{% include 'productos/_js_tarjeta.html' %}
+</body>
+</html>
