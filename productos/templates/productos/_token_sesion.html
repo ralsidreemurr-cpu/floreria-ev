@@ -1,0 +1,21 @@
+{% if user.is_authenticated %}
+<script>
+(function () {
+    var CLAVE = 'floreria_token';
+    var LOGOUT = "{% url 'cerrar_sesion' %}";
+
+    // Pide el token a la sesión web activa y lo guarda en sessionStorage
+    fetch("{% url 'api_mi_token' %}", { credentials: 'same-origin' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) { if (d && d.token) sessionStorage.setItem(CLAVE, d.token); })
+        .catch(function () { /* sin red: la tienda sigue funcionando sin token */ });
+
+    // Al cerrar sesión, borra el token del navegador
+    document.querySelectorAll('form').forEach(function (f) {
+        if (f.getAttribute('action') === LOGOUT) {
+            f.addEventListener('submit', function () { sessionStorage.removeItem(CLAVE); });
+        }
+    });
+})();
+</script>
+{% endif %}

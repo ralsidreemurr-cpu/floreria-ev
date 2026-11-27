@@ -1,0 +1,167 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sesiones - Florería Flowery</title>
+    <style>
+        body {
+            font-family: 'Trebuchet MS', Arial, sans-serif;
+            background-color: #141420;
+            margin: 0;
+            padding: 0;
+            color: #f5f0dc;
+        }
+        .contenedor {
+            width: 85%;
+            max-width: 1000px;
+            margin: 0 auto;
+            padding: 30px 0 60px;
+        }
+        .logo-wrap { text-align: center; }
+        .logo-wrap img { width: 80px; image-rendering: pixelated; }
+        h1 {
+            text-align: center;
+            color: #ffd34d;
+            text-shadow: 2px 2px 0 #3e2f0a;
+            margin-top: 5px;
+        }
+        .acciones {
+            text-align: center;
+            margin-bottom: 25px;
+        }
+        .boton {
+            display: inline-block;
+            background-color: #1a1a2e;
+            border: 3px solid #ffd34d;
+            color: #ffd34d;
+            text-decoration: none;
+            font-weight: bold;
+            padding: 12px 26px;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        .boton:hover {
+            background-color: #ffd34d;
+            color: #1a1a2e;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background-color: #1f1f30;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        th, td {
+            padding: 12px 15px;
+            text-align: left;
+            border-bottom: 1px solid #333;
+        }
+        th {
+            background-color: #3e2f0a;
+            color: #ffd34d;
+        }
+        .estado-si { color: #8bc34a; font-weight: bold; }
+        .estado-no { color: #e57373; font-weight: bold; }
+        .fila-acciones a { margin-right: 10px; font-size: 13px; text-decoration: none; }
+        .editar { color: #f3b23c; }
+        .eliminar { color: #e57373; }
+        .volver {
+            display: block;
+            text-align: center;
+            margin-top: 25px;
+            color: #bbb;
+            text-decoration: none;
+        }
+        .volver:hover { text-decoration: underline; }
+        .mensaje { background: #2a3e2a; color: #8bc34a; padding: 12px 16px; border-radius: 6px; margin-bottom: 18px; text-align: center; }
+        .miniatura { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; display: block; }
+        .sin-foto { width: 48px; height: 48px; border-radius: 6px; background: #2a2a3d; display: flex; align-items: center; justify-content: center; font-size: 22px; }
+        .barra-usuario { text-align: center; color: #bbb; font-size: 13px; margin-bottom: 14px; }
+        .barra-usuario form { display: inline; }
+        .btn-salir { background: none; border: 1px solid #e57373; color: #e57373; border-radius: 4px; padding: 4px 12px; cursor: pointer; font-size: 13px; margin-left: 8px; }
+        .btn-salir:hover { background: #e57373; color: #141420; }
+        .tabla-scroll { overflow-x: auto; }
+        .tabla-scroll table { min-width: 640px; }
+    
+        .resumen { text-align: center; color: #bbb; margin-bottom: 18px; }
+        .estado-activa { color: #8bc34a; font-weight: bold; }
+        .estado-revocada { color: #e57373; font-weight: bold; }
+        .estado-expirada { color: #bbb; font-weight: bold; }
+        .actual { color: #ffd34d; font-size: 12px; }
+        .nav-sesiones { text-align: center; margin-bottom: 20px; }
+        .btn-revocar { background: none; border: 1px solid #e57373; color: #e57373; border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
+        .btn-revocar:hover { background: #e57373; color: #141420; }
+        .mono { font-family: Consolas, monospace; font-size: 12px; }
+        .pequeno { font-size: 12px; color: #bbb; }
+</style>
+</head>
+<body>
+<div class="contenedor">
+    <div class="logo-wrap">
+        <img src="{% static 'productos/img/CARAFLOWEY.png' %}" alt="">
+    </div>
+    <h1>Sesiones</h1>
+
+    <div class="barra-usuario">
+        Sesión iniciada como <strong>{{ user.username }}</strong>
+        <form method="POST" action="{% url 'cerrar_sesion' %}">
+            {% csrf_token %}
+            <button type="submit" class="btn-salir">Cerrar sesión</button>
+        </form>
+    </div>
+
+    {% for m in messages %}<div class="mensaje">{{ m }}</div>{% endfor %}
+
+    <div class="nav-sesiones">
+        <a href="{% url 'panel_admin' %}" class="boton">← Volver al panel</a>
+    </div>
+
+    <p class="resumen">{{ activas }} sesión{{ activas|pluralize:"es" }} activa{{ activas|pluralize }} · se registran en la tabla <code>productos_sesion</code> de MySQL</p>
+
+    <div class="tabla-scroll">
+    <table>
+        <thead>
+            <tr>
+                <th>Usuario</th>
+                <th>Origen</th>
+                <th>IP / navegador</th>
+                <th>Inicio</th>
+                <th>Expira</th>
+                <th>Último acceso</th>
+                <th>Estado</th>
+                <th>Acción</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for s in sesiones %}
+            <tr>
+                <td>{{ s.usuario.username }}{% if s.sid == sid_actual %}<br><span class="actual">(esta sesión)</span>{% endif %}</td>
+                <td>{{ s.get_origen_display }}</td>
+                <td>{{ s.ip|default:"-" }}<br><span class="pequeno">{{ s.navegador|truncatechars:38 }}</span></td>
+                <td>{{ s.creada|date:"d/m/Y H:i" }}</td>
+                <td>{{ s.expira|date:"d/m/Y H:i" }}</td>
+                <td>{{ s.ultimo_acceso|date:"d/m/Y H:i"|default:"-" }}</td>
+                <td>
+                    <span class="estado-{{ s.estado }}">{{ s.estado|capfirst }}</span>
+                    {% if s.revocada %}<br><span class="pequeno">{{ s.motivo_revocacion }}</span>{% endif %}
+                </td>
+                <td>
+                    {% if s.activa %}
+                    <form method="POST" action="{% url 'revocar_sesion' s.sid %}">
+                        {% csrf_token %}
+                        <button type="submit" class="btn-revocar">Revocar</button>
+                    </form>
+                    {% else %}-{% endif %}
+                </td>
+            </tr>
+        {% empty %}
+            <tr><td colspan="8" style="text-align:center;">No hay sesiones registradas.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+</div>
+</body>
+</html>

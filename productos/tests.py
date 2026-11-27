@@ -1,14 +1,22 @@
 """
-Pruebas automáticas: login, token, validaciones y API REST.
+Pruebas automáticas: JWT, sesiones, decorador, API REST, Swagger, validaciones y cuentas.
 Se ejecutan con:  python manage.py test
 """
+import time
+import uuid
+from datetime import timedelta
+
+import jwt
 from django.contrib.auth.models import User
-from django.test import TestCase
-from rest_framework.authtoken.models import Token
+from django.test import Client, TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
+from rest_framework_simplejwt.settings import api_settings
 
-from .models import Cliente, Producto
+from .autenticacion import COOKIE_ACCESS, COOKIE_REFRESH, validar_access
+from .models import Cliente, Producto, Sesion
 
+CLAVE = 'clave-segura-123'
 VALIDO = {
     'nombre': 'Rosas rojas',
     'descripcion': 'Ramo de 12 rosas',
@@ -20,116 +28,478 @@ VALIDO = {
 
 
 class BaseApiTest(TestCase):
+    """Crea un administrador y le entrega un access/refresh token por la API."""
+
     def setUp(self):
-        self.usuario = User.objects.create_user('admin', password='clave-segura-123', is_staff=True)
-        self.token = Token.objects.create(user=self.usuario)
-        self.api = APIClient()
-        self.api.credentials(HTTP_AUTHORIZATION=f'Token {self.token.key}')
+        self.usuario = User.objects.create_user('admin', password=CLAVE, is_staff=True)
         self.anonimo = APIClient()
+        r = self.anonimo.post('/api/token/', {'username': 'admin', 'password': CLAVE}, format='json')
+        self.access, self.refresh = r.json()['access'], r.json()['refresh']
+        self.sesion_api = Sesion.objects.get(usuario=self.usuario, origen='api')
+        self.api = APIClient()
+        self.api.credentials(HTTP_AUTHORIZATION=f'Bearer {self.access}')
+
+    # ---- ayudas
+    def entrar_web(self, cliente=None, usuario='admin', clave=CLAVE):
+        c = cliente or self.client
+        return c.post('/login/', {'username': usuario, 'password': clave})
+
+    def jwt_manual(self, tipo='access', vence_en=300, sid=None, clave=None, usuario=None):
+        """Fabrica un JWT a mano para probar casos límite (vencido, firma falsa, etc.)."""
+        ahora = int(time.time())
+        carga = {'token_type': tipo, 'exp': ahora + vence_en, 'iat': ahora, 'jti': uuid.uuid4().hex,
+                 'user_id': (usuario or self.usuario).id, 'sid': str(sid or self.sesion_api.sid)}
+        return jwt.encode(carga, clave or api_settings.SIGNING_KEY, algorithm='HS256')
+
+    def bearer(self, token):
+        c = APIClient()
+        c.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+        return c
 
 
-class LoginTests(BaseApiTest):
-    def test_login_correcto_entrega_token(self):
-        r = self.anonimo.post('/api/login/', {'username': 'admin', 'password': 'clave-segura-123'}, format='json')
+# ===========================================================================
+# JWT: access token, refresh token, verificación y revocación (API)
+# ===========================================================================
+class JWTTests(BaseApiTest):
+    # ---- obtener tokens
+    def test_obtener_tokens_entrega_access_y_refresh_y_registra_la_sesion(self):
+        r = self.anonimo.post('/api/token/', {'username': 'admin', 'password': CLAVE}, format='json')
+        d = r.json()
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()['token'], self.token.key)
+        self.assertEqual(d['tipo'], 'Bearer')
+        self.assertTrue(d['access'] and d['refresh'] and d['es_admin'])
+        self.assertEqual(Sesion.objects.filter(usuario=self.usuario, origen='api').count(), 2)
 
-    def test_login_crea_token_si_no_existe(self):
-        Token.objects.all().delete()
-        r = self.anonimo.post('/api/login/', {'username': 'admin', 'password': 'clave-segura-123'}, format='json')
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(Token.objects.filter(user=self.usuario).exists())
+    def test_la_sesion_guarda_los_identificadores_de_los_tokens(self):
+        refresh = jwt.decode(self.refresh, options={'verify_signature': False})
+        access = jwt.decode(self.access, options={'verify_signature': False})
+        self.sesion_api.refresh_from_db()
+        self.assertEqual(self.sesion_api.refresh_jti, refresh['jti'])
+        self.assertEqual(self.sesion_api.access_jti, access['jti'])
+        self.assertEqual(refresh['sid'], str(self.sesion_api.sid))
+        self.assertEqual(access['sid'], str(self.sesion_api.sid))
+        self.assertEqual((access['token_type'], refresh['token_type']), ('access', 'refresh'))
 
-    def test_login_clave_incorrecta(self):
-        r = self.anonimo.post('/api/login/', {'username': 'admin', 'password': 'mala'}, format='json')
+    def test_el_access_es_corto_y_el_refresh_largo(self):
+        access = jwt.decode(self.access, options={'verify_signature': False})
+        refresh = jwt.decode(self.refresh, options={'verify_signature': False})
+        self.assertLess(access['exp'] - access['iat'], refresh['exp'] - refresh['iat'])
+        self.assertGreater(refresh['exp'] - refresh['iat'], 6 * 24 * 3600)      # unos 7 días
+
+    def test_credenciales_incorrectas_401(self):
+        r = self.anonimo.post('/api/token/', {'username': 'admin', 'password': 'mala'}, format='json')
         self.assertEqual(r.status_code, 401)
         self.assertIn('incorrectos', r.json()['error'])
 
-    def test_login_campos_vacios(self):
-        r = self.anonimo.post('/api/login/', {'username': '', 'password': ''}, format='json')
+    def test_campos_vacios_400(self):
+        r = self.anonimo.post('/api/token/', {'username': '', 'password': ''}, format='json')
         self.assertEqual(r.status_code, 400)
 
-    def test_api_login_no_abre_sesion_web(self):
-        self.anonimo.post('/api/login/', {'username': 'admin', 'password': 'clave-segura-123'}, format='json')
-        self.assertEqual(self.anonimo.get('/panel/').status_code, 302)
+    def test_cuenta_desactivada_no_obtiene_tokens(self):
+        User.objects.filter(pk=self.usuario.pk).update(is_active=False)
+        r = self.anonimo.post('/api/token/', {'username': 'admin', 'password': CLAVE}, format='json')
+        self.assertEqual(r.status_code, 401)
 
-    # ---- login de la página web (formulario del servidor)
-    def test_login_web_correcto_entra_al_panel_y_guarda_token_en_bd(self):
-        Token.objects.all().delete()
-        r = self.client.post('/login/', {'username': 'admin', 'password': 'clave-segura-123'})
+    # ---- usar el access token
+    def test_access_valido_autoriza_la_api(self):
+        self.assertEqual(self.api.get('/api/productos/').status_code, 200)
+
+    def test_sin_token_401(self):
+        r = self.anonimo.get('/api/productos/')
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.json()['codigo'], 'token_ausente')
+        self.assertIn('Bearer', r['WWW-Authenticate'])
+
+    def test_formato_de_encabezado_invalido_401(self):
+        c = APIClient(); c.credentials(HTTP_AUTHORIZATION=f'Token {self.access}')
+        r = c.get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'formato_invalido'))
+
+    def test_token_basura_401(self):
+        r = self.bearer('esto.no.es.un.jwt').get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_invalido'))
+
+    def test_token_firmado_con_otra_clave_401(self):
+        r = self.bearer(self.jwt_manual(clave='otra-clave-secreta-de-32-caracteres!!')).get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_invalido'))
+
+    def test_access_vencido_401(self):
+        r = self.bearer(self.jwt_manual(vence_en=-10)).get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_vencido'))
+        self.assertIn('refresh', r.json()['error'])
+
+    def test_refresh_no_sirve_como_access_401(self):
+        r = self.bearer(self.refresh).get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_tipo_incorrecto'))
+
+    def test_token_de_una_sesion_inexistente_401(self):
+        r = self.bearer(self.jwt_manual(sid=uuid.uuid4())).get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'sesion_invalida'))
+
+    def test_todos_los_metodos_exigen_token(self):
+        p = Producto.objects.create(nombre='Lirios', precio=100, stock=1)
+        for metodo, url in [('get', '/api/productos/'), ('post', '/api/productos/'),
+                            ('get', f'/api/productos/{p.id}/'), ('put', f'/api/productos/{p.id}/'),
+                            ('delete', f'/api/productos/{p.id}/'), ('get', '/api/mi-cuenta/'),
+                            ('post', '/api/logout/')]:
+            r = getattr(self.anonimo, metodo)(url, format='json')
+            self.assertEqual(r.status_code, 401, f'{metodo.upper()} {url}')
+        self.assertTrue(Producto.objects.filter(id=p.id).exists())
+
+    # ---- renovar con el refresh token
+    def test_refresh_entrega_un_access_nuevo_que_funciona(self):
+        r = self.anonimo.post('/api/token/refresh/', {'refresh': self.refresh}, format='json')
+        self.assertEqual(r.status_code, 200)
+        nuevo = r.json()['access']
+        self.assertNotEqual(nuevo, self.access)
+        self.assertEqual(self.bearer(nuevo).get('/api/productos/').status_code, 200)
+        self.sesion_api.refresh_from_db()
+        self.assertEqual(self.sesion_api.access_jti, jwt.decode(nuevo, options={'verify_signature': False})['jti'])
+
+    def test_refresh_con_access_token_es_tipo_incorrecto(self):
+        r = self.anonimo.post('/api/token/refresh/', {'refresh': self.access}, format='json')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_tipo_incorrecto'))
+
+    def test_refresh_invalido_o_vencido_401(self):
+        for crudo, codigo in [('basura', 'token_invalido'), (self.jwt_manual('refresh', vence_en=-10), 'token_vencido')]:
+            r = self.anonimo.post('/api/token/refresh/', {'refresh': crudo}, format='json')
+            self.assertEqual((r.status_code, r.json()['codigo']), (401, codigo))
+
+    def test_refresh_vacio_400(self):
+        self.assertEqual(self.anonimo.post('/api/token/refresh/', {}, format='json').status_code, 400)
+
+    def test_refresh_que_no_es_el_de_la_sesion_se_rechaza(self):
+        otro = self.jwt_manual('refresh')                     # firma válida, pero no es el que se entregó
+        r = self.anonimo.post('/api/token/refresh/', {'refresh': otro}, format='json')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_invalido'))
+
+    # ---- verificar
+    def test_verify_access_y_refresh(self):
+        r = self.anonimo.post('/api/token/verify/', {'token': self.access}, format='json')
+        self.assertEqual((r.status_code, r.json()['valido'], r.json()['tipo']), (200, True, 'access'))
+        r = self.anonimo.post('/api/token/verify/', {'token': self.refresh}, format='json')
+        self.assertEqual((r.status_code, r.json()['tipo'], r.json()['usuario']), (200, 'refresh', 'admin'))
+
+    def test_verify_rechaza_tokens_malos(self):
+        for crudo, codigo in [('basura', 'token_invalido'), (self.jwt_manual(vence_en=-5), 'token_vencido')]:
+            r = self.anonimo.post('/api/token/verify/', {'token': crudo}, format='json')
+            self.assertEqual((r.status_code, r.json()['codigo']), (401, codigo))
+        self.assertEqual(self.anonimo.post('/api/token/verify/', {}, format='json').status_code, 400)
+
+    # ---- sesión: revocación y vencimiento
+    def test_logout_revoca_la_sesion_y_mueren_access_y_refresh(self):
+        r = self.api.post('/api/logout/')
+        self.assertEqual(r.status_code, 200)
+        self.sesion_api.refresh_from_db()
+        self.assertTrue(self.sesion_api.revocada)
+        r = self.api.get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'sesion_revocada'))
+        r = self.anonimo.post('/api/token/refresh/', {'refresh': self.refresh}, format='json')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'sesion_revocada'))
+        r = self.anonimo.post('/api/token/verify/', {'token': self.access}, format='json')
+        self.assertEqual(r.status_code, 401)
+
+    def test_revocar_una_sesion_no_afecta_a_las_otras(self):
+        r2 = self.anonimo.post('/api/token/', {'username': 'admin', 'password': CLAVE}, format='json').json()
+        self.api.post('/api/logout/')
+        self.assertEqual(self.bearer(r2['access']).get('/api/productos/').status_code, 200)
+
+    def test_sesion_expirada_401(self):
+        Sesion.objects.filter(pk=self.sesion_api.pk).update(expira=timezone.now() - timedelta(minutes=1))
+        r = self.api.get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'sesion_expirada'))
+        r = self.anonimo.post('/api/token/refresh/', {'refresh': self.refresh}, format='json')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'sesion_expirada'))
+
+    def test_usuario_desactivado_pierde_acceso(self):
+        User.objects.filter(pk=self.usuario.pk).update(is_active=False)
+        r = self.api.get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'usuario_inactivo'))
+
+    def test_el_ultimo_acceso_se_actualiza(self):
+        Sesion.objects.filter(pk=self.sesion_api.pk).update(ultimo_acceso=timezone.now() - timedelta(hours=1))
+        self.api.get('/api/productos/')
+        self.sesion_api.refresh_from_db()
+        self.assertGreater(self.sesion_api.ultimo_acceso, timezone.now() - timedelta(minutes=1))
+
+    def test_estados_de_la_sesion(self):
+        s = self.sesion_api
+        self.assertEqual(s.estado, 'activa')
+        s.expira = timezone.now() - timedelta(seconds=1)
+        self.assertEqual(s.estado, 'expirada')
+        s.expira = timezone.now() + timedelta(days=1)
+        s.revocar('prueba')
+        self.assertEqual((s.estado, s.motivo_revocacion), ('revocada', 'prueba'))
+
+    # ---- clientes con JWT
+    def test_cliente_obtiene_tokens_pero_no_usa_los_productos(self):
+        self.client.post('/registro/', REGISTRO)
+        r = APIClient().post('/api/token/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026'}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()['es_admin'])
+        c = self.bearer(r.json()['access'])
+        for metodo, url in [('get', '/api/productos/'), ('post', '/api/productos/'), ('delete', '/api/productos/1/')]:
+            resp = getattr(c, metodo)(url, format='json')
+            self.assertEqual(resp.status_code, 403, url)
+            self.assertEqual(resp.json()['codigo'], 'sin_permiso')
+
+    def test_mi_cuenta_de_cliente_no_expone_el_numero_de_tarjeta(self):
+        self.client.post('/registro/', {**REGISTRO, **TARJETA})
+        r = APIClient().post('/api/token/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026'}, format='json')
+        d = self.bearer(r.json()['access']).get('/api/mi-cuenta/').json()
+        self.assertEqual((d['usuario'], d['es_admin']), ('maria.flores', False))
+        self.assertEqual(d['tarjeta'], '**** **** **** 1111')
+        self.assertNotIn('4111', str(d))
+
+    def test_mi_cuenta_de_administrador(self):
+        d = self.api.get('/api/mi-cuenta/').json()
+        self.assertEqual((d['usuario'], d['es_admin']), ('admin', True))
+
+
+# ===========================================================================
+# WEB: sesión con cookies persistentes + decorador personalizado
+# ===========================================================================
+class SesionWebTests(BaseApiTest):
+    def test_login_web_registra_la_sesion_y_entrega_cookies_persistentes(self):
+        r = self.entrar_web()
         self.assertRedirects(r, '/panel/')
-        self.assertTrue(Token.objects.filter(user=self.usuario).exists())
+        sesion = Sesion.objects.get(usuario=self.usuario, origen='web')
+        self.assertTrue(sesion.activa)
+        acceso, refresco = self.client.cookies[COOKIE_ACCESS], self.client.cookies[COOKIE_REFRESH]
+        for ck in (acceso, refresco):
+            self.assertTrue(ck['httponly'])
+            self.assertEqual(ck['samesite'], 'Lax')
+        self.assertEqual(int(acceso['max-age']), int(api_settings.ACCESS_TOKEN_LIFETIME.total_seconds()))
+        self.assertGreater(int(refresco['max-age']), 6 * 24 * 3600)            # persiste unos 7 días
 
-    def test_login_web_clave_incorrecta_muestra_error(self):
+    def test_login_web_con_clave_incorrecta_no_crea_sesion_ni_cookies(self):
         r = self.client.post('/login/', {'username': 'admin', 'password': 'mala'})
         self.assertContains(r, 'Usuario o contraseña incorrectos.')
-        self.assertEqual(self.client.get('/panel/').status_code, 302)
+        self.assertFalse(Sesion.objects.filter(origen='web').exists())
+        self.assertNotIn(COOKIE_ACCESS, self.client.cookies)
 
     def test_login_web_campos_vacios(self):
         r = self.client.post('/login/', {'username': '', 'password': ''})
         self.assertContains(r, 'Debes ingresar usuario y contraseña.')
 
     def test_login_web_respeta_next_y_no_acepta_sitios_externos(self):
-        r = self.client.post('/login/', {'username': 'admin', 'password': 'clave-segura-123', 'next': '/crear/'})
+        r = self.client.post('/login/', {'username': 'admin', 'password': CLAVE, 'next': '/crear/'})
         self.assertRedirects(r, '/crear/')
-        self.client.logout()
-        r = self.client.post('/login/', {'username': 'admin', 'password': 'clave-segura-123', 'next': 'https://malo.com/'})
+        self.client.post('/logout/')
+        r = self.client.post('/login/', {'username': 'admin', 'password': CLAVE, 'next': 'https://malo.com/'})
         self.assertRedirects(r, '/panel/')
 
-    def test_el_token_nunca_llega_al_navegador_en_la_web(self):
-        pagina_login = self.client.get('/login/')
-        login = self.client.post('/login/', {'username': 'admin', 'password': 'clave-segura-123'}, follow=True)
-        panel = self.client.get('/panel/')
-        for r in (pagina_login, login, panel):
-            self.assertNotContains(r, self.token.key)
+    def test_los_tokens_nunca_aparecen_en_el_html(self):
+        self.entrar_web()
+        acceso = self.client.cookies[COOKIE_ACCESS].value
+        refresco = self.client.cookies[COOKIE_REFRESH].value
+        for url in ['/', '/panel/', '/panel/sesiones/', '/login/']:
+            r = self.client.get(url, follow=True)
+            self.assertNotContains(r, acceso)
+            self.assertNotContains(r, refresco)
             self.assertNotContains(r, 'sessionStorage')
-        self.assertTrue(self.client.cookies['sessionid']['httponly'])
+            self.assertNotContains(r, 'localStorage')
 
-    def test_panel_sin_sesion_redirige_al_login(self):
-        for url in ['/panel/', '/crear/']:
+    # ---- decorador personalizado
+    def test_el_decorador_conserva_el_nombre_de_la_vista(self):
+        from . import views
+        self.assertEqual(views.panel_admin.__name__, 'panel_admin')
+
+    def test_vistas_protegidas_sin_sesion_redirigen_al_login_con_next(self):
+        p = Producto.objects.create(nombre='Lirios', precio=100, stock=1)
+        for url in ['/panel/', '/crear/', f'/editar/{p.id}/', f'/eliminar/{p.id}/', '/panel/sesiones/']:
             r = self.client.get(url)
-            self.assertEqual(r.status_code, 302)
-            self.assertTrue(r['Location'].startswith('/login/'))
+            self.assertRedirects(r, f'/login/?next={url}', fetch_redirect_response=False, msg_prefix=url)
+        self.assertRedirects(self.client.get('/cuenta/'), '/cliente/login/?next=/cuenta/', fetch_redirect_response=False)
 
-    def test_pagina_publica_y_login_son_accesibles(self):
-        self.assertEqual(self.client.get('/').status_code, 200)
-        self.assertEqual(self.client.get('/login/').status_code, 200)
+    def test_con_sesion_valida_se_accede(self):
+        self.entrar_web()
+        for url in ['/panel/', '/crear/', '/panel/sesiones/']:
+            self.assertEqual(self.client.get(url).status_code, 200, url)
 
-    def test_cerrar_sesion_elimina_token(self):
-        self.client.login(username='admin', password='clave-segura-123')
+    def test_cookie_falsa_no_da_acceso_y_se_limpia(self):
+        c = Client()
+        c.cookies[COOKIE_ACCESS] = 'cookie.falsa.xxx'
+        r = c.get('/panel/')
+        self.assertRedirects(r, '/login/?next=/panel/', fetch_redirect_response=False)
+        self.assertEqual(r.cookies[COOKIE_ACCESS]['max-age'], 0)
+
+    def test_el_refresh_no_sirve_como_cookie_de_access(self):
+        self.entrar_web()
+        c = Client()
+        c.cookies[COOKIE_ACCESS] = self.client.cookies[COOKIE_REFRESH].value
+        self.assertEqual(c.get('/panel/').status_code, 302)
+
+    # ---- persistencia: cerrar y volver a abrir el navegador
+    def test_la_sesion_sigue_viva_al_cerrar_y_abrir_el_navegador(self):
+        self.entrar_web()
+        navegador_nuevo = Client()                              # "cerró y abrió el navegador": solo quedan las cookies persistentes
+        for nombre in (COOKIE_ACCESS, COOKIE_REFRESH):
+            navegador_nuevo.cookies[nombre] = self.client.cookies[nombre].value
+        self.assertEqual(navegador_nuevo.get('/panel/').status_code, 200)
+
+    def test_si_el_access_vencio_se_renueva_solo_con_el_refresh(self):
+        self.entrar_web()
+        refresh = self.client.cookies[COOKIE_REFRESH].value
+        sesion = Sesion.objects.get(usuario=self.usuario, origen='web')
+        casos = {'sin cookie de access (ya expiró en el navegador)': None,
+                 'access vencido': self.jwt_manual(vence_en=-30, sid=sesion.sid)}
+        for nombre, access in casos.items():
+            c = Client()
+            c.cookies[COOKIE_REFRESH] = refresh
+            if access:
+                c.cookies[COOKIE_ACCESS] = access
+            r = c.get('/panel/')
+            self.assertEqual(r.status_code, 200, nombre)
+            nuevo = r.cookies[COOKIE_ACCESS].value
+            self.assertEqual(validar_access(nuevo).sid, sesion.sid, nombre)      # el access nuevo es válido
+
+    def test_refresh_falso_no_renueva(self):
+        c = Client()
+        c.cookies[COOKIE_REFRESH] = 'refresh.falso.xxx'
+        self.assertEqual(c.get('/panel/').status_code, 302)
+
+    # ---- cerrar y revocar
+    def test_cerrar_sesion_revoca_la_sesion_y_borra_las_cookies(self):
+        self.entrar_web()
         r = self.client.post('/logout/')
-        self.assertEqual(r.status_code, 302)
-        self.assertFalse(Token.objects.filter(user=self.usuario).exists())
+        self.assertRedirects(r, '/login/')
+        sesion = Sesion.objects.get(usuario=self.usuario, origen='web')
+        self.assertEqual((sesion.revocada, sesion.motivo_revocacion), (True, 'logout'))
+        self.assertEqual(r.cookies[COOKIE_ACCESS]['max-age'], 0)
+        self.assertEqual(r.cookies[COOKIE_REFRESH]['max-age'], 0)
         self.assertEqual(self.client.get('/panel/').status_code, 302)
 
-    def test_logout_api_invalida_el_token(self):
-        r = self.api.post('/api/logout/')
-        self.assertEqual(r.status_code, 200)
-        r = self.api.get('/api/productos/')
-        self.assertEqual(r.status_code, 401)
+    def test_cerrar_sesion_con_las_cookies_copiadas_tampoco_sirve(self):
+        self.entrar_web()
+        copia = Client()
+        for nombre in (COOKIE_ACCESS, COOKIE_REFRESH):
+            copia.cookies[nombre] = self.client.cookies[nombre].value
+        self.client.post('/logout/')
+        self.assertEqual(copia.get('/panel/').status_code, 302)               # la sesión quedó revocada en la BD
+
+    def test_sesion_revocada_se_detecta_y_avisa(self):
+        self.entrar_web()
+        Sesion.objects.get(usuario=self.usuario, origen='web').revocar('prueba')
+        r = self.client.get('/panel/', follow=True)
+        self.assertRedirects(r, '/login/?next=/panel/')
+        self.assertContains(r, 'revocada')
+
+    def test_sesion_expirada_se_detecta_y_avisa(self):
+        self.entrar_web()
+        Sesion.objects.filter(usuario=self.usuario, origen='web').update(expira=timezone.now() - timedelta(minutes=1))
+        r = self.client.get('/panel/', follow=True)
+        self.assertRedirects(r, '/login/?next=/panel/')
+        self.assertContains(r, 'expiró')
+
+    def test_logout_exige_post(self):
+        self.entrar_web()
+        self.assertEqual(self.client.get('/logout/').status_code, 405)
+
+    # ---- administración de sesiones (panel)
+    def test_el_panel_de_sesiones_lista_y_marca_la_actual(self):
+        self.entrar_web()
+        r = self.client.get('/panel/sesiones/')
+        self.assertContains(r, 'admin')
+        self.assertContains(r, 'esta sesión')
+        self.assertContains(r, 'Revocar')
+
+    def test_admin_revoca_la_sesion_de_otro_usuario(self):
+        self.client.post('/registro/', REGISTRO)                               # cliente con sesión
+        cliente_web = Client()
+        cliente_web.post('/cliente/login/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026'})
+        self.assertEqual(cliente_web.get('/cuenta/').status_code, 200)
+        sesion = Sesion.objects.filter(usuario__username='maria.flores', origen='web').latest('creada')
+
+        admin_web = Client()
+        self.entrar_web(admin_web)
+        r = admin_web.post(f'/panel/sesiones/{sesion.sid}/revocar/')
+        self.assertRedirects(r, '/panel/sesiones/')
+        sesion.refresh_from_db()
+        self.assertTrue(sesion.revocada)
+        self.assertIn('revocada por admin', sesion.motivo_revocacion)
+        self.assertEqual(cliente_web.get('/cuenta/').status_code, 302)        # esa sesión murió
+
+    def test_admin_revoca_una_sesion_de_la_api(self):
+        self.entrar_web()
+        r = self.client.post(f'/panel/sesiones/{self.sesion_api.sid}/revocar/')
+        self.assertRedirects(r, '/panel/sesiones/')
+        self.assertEqual(self.api.get('/api/productos/').json()['codigo'], 'sesion_revocada')
+
+    def test_admin_revoca_su_propia_sesion_y_sale(self):
+        self.entrar_web()
+        sesion = Sesion.objects.get(usuario=self.usuario, origen='web')
+        r = self.client.post(f'/panel/sesiones/{sesion.sid}/revocar/')
+        self.assertRedirects(r, '/login/')
+        self.assertEqual(self.client.get('/panel/').status_code, 302)
+
+    def test_revocar_exige_post(self):
+        self.entrar_web()
+        self.assertEqual(self.client.get(f'/panel/sesiones/{self.sesion_api.sid}/revocar/').status_code, 405)
+
+    def test_cliente_no_ve_ni_revoca_sesiones(self):
+        self.client.post('/registro/', REGISTRO)
+        self.assertRedirects(self.client.get('/panel/sesiones/'), '/', fetch_redirect_response=False)
+        r = self.client.post(f'/panel/sesiones/{self.sesion_api.sid}/revocar/')
+        self.assertRedirects(r, '/', fetch_redirect_response=False)
+        self.sesion_api.refresh_from_db()
+        self.assertFalse(self.sesion_api.revocada)
 
 
-class TokenTests(BaseApiTest):
-    def test_sin_token_401(self):
-        r = self.anonimo.get('/api/productos/')
-        self.assertEqual(r.status_code, 401)
-        self.assertIn('Falta el token', r.json()['error'])
+# ===========================================================================
+# SWAGGER / OpenAPI
+# ===========================================================================
+class SwaggerTests(BaseApiTest):
+    def esquema(self):
+        return self.anonimo.get('/api/schema/?format=json').json()
 
-    def test_token_invalido_401(self):
-        c = APIClient(); c.credentials(HTTP_AUTHORIZATION='Token abc123falso')
-        r = c.get('/api/productos/')
-        self.assertEqual(r.status_code, 401)
-        self.assertIn('inválido', r.json()['error'])
+    def test_la_documentacion_es_publica(self):
+        for url in ['/api/schema/', '/api/docs/', '/api/redoc/']:
+            self.assertEqual(self.anonimo.get(url).status_code, 200, url)
 
-    def test_todos_los_metodos_exigen_token(self):
-        p = Producto.objects.create(nombre='Lirios', precio=100, stock=1)
-        casos = [('get', '/api/productos/'), ('post', '/api/productos/'),
-                 ('get', f'/api/productos/{p.id}/'), ('put', f'/api/productos/{p.id}/'),
-                 ('delete', f'/api/productos/{p.id}/')]
-        for metodo, url in casos:
-            r = getattr(self.anonimo, metodo)(url, format='json')
-            self.assertEqual(r.status_code, 401, f'{metodo.upper()} {url}')
-        self.assertTrue(Producto.objects.filter(id=p.id).exists())
+    def test_swagger_ui_carga_desde_el_propio_proyecto(self):
+        r = self.client.get('/api/docs/')
+        self.assertContains(r, 'swagger-ui')
+        self.assertContains(r, 'drf_spectacular_sidecar')                    # sin depender de internet
+
+    def test_documenta_todos_los_endpoints_y_metodos(self):
+        rutas = self.esquema()['paths']
+        esperado = {
+            '/api/token/': ['post'], '/api/token/refresh/': ['post'], '/api/token/verify/': ['post'],
+            '/api/logout/': ['post'], '/api/mi-cuenta/': ['get'],
+            '/api/productos/': ['get', 'post'],
+            '/api/productos/{producto_id}/': ['get', 'put', 'delete'],
+        }
+        for ruta, metodos in esperado.items():
+            self.assertIn(ruta, rutas)
+            for m in metodos:
+                self.assertIn(m, rutas[ruta], f'{m.upper()} {ruta}')
+
+    def test_documenta_el_esquema_jwt_bearer(self):
+        esquemas = self.esquema()['components']['securitySchemes']
+        self.assertEqual(esquemas['jwtAuth']['scheme'], 'bearer')
+        self.assertEqual(esquemas['jwtAuth']['bearerFormat'], 'JWT')
+
+    def test_los_endpoints_protegidos_exigen_jwt_y_el_login_no(self):
+        rutas = self.esquema()['paths']
+        self.assertIn({'jwtAuth': []}, rutas['/api/productos/']['get']['security'])
+        self.assertIn({'jwtAuth': []}, rutas['/api/logout/']['post']['security'])
+        self.assertNotIn({'jwtAuth': []}, rutas['/api/token/']['post'].get('security', []))
+        self.assertNotIn({'jwtAuth': []}, rutas['/api/token/refresh/']['post'].get('security', []))
+
+    def test_documenta_cuerpos_y_codigos_de_respuesta(self):
+        rutas = self.esquema()['paths']
+        post = rutas['/api/productos/']['post']
+        self.assertIn('requestBody', post)
+        self.assertTrue({'201', '400', '401', '403'} <= set(post['responses']))
+        self.assertTrue({'200', '400', '401', '404'} <= set(rutas['/api/productos/{producto_id}/']['put']['responses']))
+        self.assertIn('204', rutas['/api/productos/{producto_id}/']['delete']['responses'])
+        self.assertIn('requestBody', rutas['/api/token/']['post'])
+
+    def test_los_endpoints_estan_agrupados_por_etiquetas(self):
+        rutas = self.esquema()['paths']
+        self.assertEqual(rutas['/api/productos/']['get']['tags'], ['Productos'])
+        self.assertEqual(rutas['/api/token/']['post']['tags'], ['Autenticación'])
 
 
 class ApiProductosTests(BaseApiTest):
@@ -275,7 +645,7 @@ class IntegracionTests(BaseApiTest):
 
     def test_administrador_no_puede_comprar(self):
         p = Producto.objects.create(nombre='Lirios', precio=100, stock=5)
-        self.client.login(username='admin', password='clave-segura-123')
+        self.entrar_web()
         r = self.client.post(f'/comprar/{p.id}/', {'cantidad': 2}, follow=True)
         p.refresh_from_db()
         self.assertEqual(p.stock, 5)
@@ -292,7 +662,7 @@ class IntegracionTests(BaseApiTest):
         self.assertEqual(p.stock, 110)
 
     def test_crud_web_con_sesion(self):
-        self.client.login(username='admin', password='clave-segura-123')
+        self.entrar_web()
         r = self.client.post('/crear/', {'nombre': 'Girasoles', 'tipo_flor': 'Girasol', 'precio': '500',
                                          'stock': '3', 'disponible': 'on'})
         self.assertEqual(r.status_code, 302)
@@ -453,12 +823,6 @@ class CuentasTests(TestCase):
         self.assertEqual(Cliente.objects.get().tarjeta_ultimos4, '1111')
 
     # ---- login y permisos: un cliente NO es administrador
-    def test_login_de_cliente_entra_a_la_tienda_y_no_crea_token(self):
-        self.registrar(); self.client.logout()
-        r = self.client.post('/cliente/login/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026'})
-        self.assertRedirects(r, '/')
-        self.assertEqual(Token.objects.count(), 0)
-
     def test_login_de_cliente_respeta_next(self):
         self.registrar(); self.client.logout()
         r = self.client.post('/cliente/login/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026',
@@ -497,22 +861,6 @@ class CuentasTests(TestCase):
             self.assertRedirects(r, '/', fetch_redirect_response=False, msg_prefix=url)
         self.client.post(f'/eliminar/{p.id}/')
         self.assertTrue(Producto.objects.filter(id=p.id).exists())
-
-    def test_cliente_no_puede_usar_la_api(self):
-        self.registrar()
-        token = Token.objects.create(user=User.objects.get())       # aunque tuviera un token
-        c = APIClient(); c.credentials(HTTP_AUTHORIZATION=f'Token {token.key}')
-        for metodo, url in [('get', '/api/productos/'), ('post', '/api/productos/'), ('delete', '/api/productos/1/')]:
-            r = getattr(c, metodo)(url, format='json')
-            self.assertEqual(r.status_code, 403, url)
-            self.assertIn('administradores', r.json()['error'])
-
-    def test_cliente_no_obtiene_token_en_el_login_de_la_api(self):
-        self.registrar()
-        r = APIClient().post('/api/login/', {'username': 'maria.flores', 'password': 'Rosa-Azul-2026'}, format='json')
-        self.assertEqual(r.status_code, 403)
-        self.assertNotIn('token', r.json())
-        self.assertEqual(Token.objects.count(), 0)
 
     def test_admin_con_sesion_va_al_panel_y_su_cuenta_redirige_al_panel(self):
         User.objects.create_user('jefe', password='clave-segura-123', is_staff=True)

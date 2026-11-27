@@ -1,4 +1,5 @@
 from django.urls import path
+from drf_spectacular.views import SpectacularAPIView, SpectacularRedocView, SpectacularSwaggerView
 from . import views, api
 
 urlpatterns = [
@@ -16,9 +17,23 @@ urlpatterns = [
     path('registro/', views.registro, name='registro'),
     path('cuenta/', views.cuenta, name='cuenta'),
 
-    # API REST
-    path('api/login/', api.LoginApiView.as_view(), name='api_login'),
+    # Sesiones (solo administradores)
+    path('panel/sesiones/', views.sesiones_admin, name='sesiones_admin'),
+    path('panel/sesiones/<uuid:sid>/revocar/', views.revocar_sesion, name='revocar_sesion'),
+
+    # API REST: JWT
+    path('api/token/', api.TokenObtenerApiView.as_view(), name='api_token'),
+    path('api/token/refresh/', api.TokenRefrescarApiView.as_view(), name='api_token_refresh'),
+    path('api/token/verify/', api.TokenVerificarApiView.as_view(), name='api_token_verify'),
     path('api/logout/', api.LogoutApiView.as_view(), name='api_logout'),
+    path('api/mi-cuenta/', api.MiCuentaApiView.as_view(), name='api_mi_cuenta'),
+
+    # API REST: productos
     path('api/productos/', api.ProductosApiView.as_view(), name='api_productos'),
     path('api/productos/<int:producto_id>/', api.ProductoDetalleApiView.as_view(), name='api_producto_detalle'),
+
+    # Documentación de la API (Swagger / OpenAPI)
+    path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
+    path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger'),
+    path('api/redoc/', SpectacularRedocView.as_view(url_name='schema'), name='redoc'),
 ]

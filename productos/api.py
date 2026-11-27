@@ -1,51 +1,64 @@
 """
-API REST de la florería (Django REST Framework + token).
+API REST de la florería (Django REST Framework + JWT).
 
-Endpoints:
-    POST   /api/login/              -> entrega el token (público)
-    POST   /api/logout/             -> elimina el token (requiere token)
-    GET    /api/productos/          -> lista productos
-    POST   /api/productos/          -> crea un producto
-    GET    /api/productos/<id>/     -> consulta un producto
-    PUT    /api/productos/<id>/     -> actualiza un producto
-    DELETE /api/productos/<id>/     -> elimina un producto
+Autenticación (JWT):
+    POST   /api/token/            usuario + contraseña  -> access token + refresh token (público)
+    POST   /api/token/refresh/    refresh token         -> access token nuevo (público)
+    POST   /api/token/verify/     token                 -> indica si es válido (público)
+    POST   /api/logout/           revoca la sesión del access token (requiere access token)
+    GET    /api/mi-cuenta/        datos del dueño del token (cualquier usuario con access token)
 
-El token se envía en cada petición protegida con el encabezado:
-    Authorization: Token <token>
+Productos (solo administradores):
+    GET    /api/productos/          lista productos
+    POST   /api/productos/          crea un producto
+    GET    /api/productos/<id>/     consulta un producto
+    PUT    /api/productos/<id>/     actualiza un producto
+    DELETE /api/productos/<id>/     elimina un producto
+
+El access token se envía en cada petición protegida con el encabezado:
+    Authorization: Bearer <access>
 """
 from django.contrib.auth import authenticate
+from drf_spectacular.utils import OpenApiExample, extend_schema
 from rest_framework import status
-from rest_framework.authtoken.models import Token
 from rest_framework.exceptions import (
     AuthenticationFailed, MethodNotAllowed, NotAuthenticated, ParseError, PermissionDenied,
 )
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView, exception_handler
+from rest_framework_simplejwt.settings import api_settings
 
+from .autenticacion import (
+    MENSAJES, ErrorJWT, crear_sesion, renovar_access, validar_cualquiera,
+)
+from .documentacion import (
+    AccessSerializer, ErrorSerializer, ErrorValidacionSerializer, MensajeSerializer,
+    MiCuentaSerializer, ProductoEntradaSerializer, ProductoRespuestaSerializer,
+    ProductoSalidaSerializer, RefreshSolicitudSerializer, TokenParSerializer,
+    TokenSolicitudSerializer, VerificarRespuestaSerializer, VerificarSolicitudSerializer,
+)
 from .forms import ProductoForm
 from .models import Producto
 
 
 # ---------------------------------------------------------------------------
-# Errores en español (token ausente, token inválido, JSON malo, etc.)
+# Errores en español (token ausente, inválido, vencido, sin permiso, etc.)
 # ---------------------------------------------------------------------------
 def manejar_errores(exc, context):
     respuesta = exception_handler(exc, context)
     if respuesta is None:
         return None
 
-    if isinstance(exc, NotAuthenticated):
-        respuesta.data = {
-            'error': 'Falta el token. Envíalo en el encabezado '
-                     'Authorization: Token <tu_token>.'
-        }
+    if isinstance(exc, ErrorJWT):
+        respuesta.data = {'error': exc.mensaje, 'codigo': exc.codigo}
+    elif isinstance(exc, NotAuthenticated):
+        respuesta.data = {'error': MENSAJES['token_ausente'], 'codigo': 'token_ausente'}
     elif isinstance(exc, AuthenticationFailed):
-        respuesta.data = {
-            'error': 'Token inválido. Inicia sesión nuevamente para obtener uno nuevo.'
-        }
+        respuesta.data = {'error': MENSAJES['token_invalido'], 'codigo': 'token_invalido'}
     elif isinstance(exc, PermissionDenied):
-        respuesta.data = {'error': 'No tienes permiso para usar la API (solo administradores).'}
+        respuesta.data = {'error': 'No tienes permiso para usar este recurso (solo administradores).',
+                          'codigo': 'sin_permiso'}
     elif isinstance(exc, ParseError):
         respuesta.data = {'error': 'El cuerpo de la solicitud no es un JSON válido.'}
     elif isinstance(exc, MethodNotAllowed):
@@ -72,8 +85,8 @@ def producto_a_dict(producto, request):
     }
 
 
-def error_respuesta(mensaje, codigo, **extra):
-    return Response({'error': mensaje, **extra}, status=codigo)
+def error_respuesta(mensaje, estado, **extra):
+    return Response({'error': mensaje, **extra}, status=estado)
 
 
 def no_existe(producto_id):
@@ -102,14 +115,38 @@ def validar_json(datos):
     return {}
 
 
+def _segundos_restantes(sesion):
+    from django.utils import timezone
+    return max(int((sesion.expira - timezone.now()).total_seconds()), 0)
+
+
+ERR_401 = ErrorSerializer
+RESP_AUTH = {
+    401: OpenApiExample(
+        'Token ausente, inválido, vencido o sesión revocada', value={'error': MENSAJES['token_vencido'], 'codigo': 'token_vencido'},
+        response_only=True, status_codes=['401']),
+}
+
+
 # ---------------------------------------------------------------------------
-# Login / logout con token
+# JWT: obtener, renovar, verificar y cerrar sesión
 # ---------------------------------------------------------------------------
-class LoginApiView(APIView):
-    """Para clientes de la API (Postman, curl, otras apps): recibe usuario y contraseña y entrega el token."""
+class TokenObtenerApiView(APIView):
     authentication_classes = []        # el login no exige token
     permission_classes = [AllowAny]
 
+    @extend_schema(
+        tags=['Autenticación'], summary='Iniciar sesión: obtener access y refresh token',
+        description='Valida usuario y contraseña, **registra la sesión en la base de datos** y entrega un '
+                    '*access token* (corto, para autorizar solicitudes) y un *refresh token* (largo, para renovar el access).',
+        request=TokenSolicitudSerializer,
+        responses={200: TokenParSerializer, 400: ErrorSerializer, 401: ErrorSerializer},
+        examples=[
+            OpenApiExample('Solicitud', value={'username': 'admin', 'password': 'tu_clave'}, request_only=True),
+            OpenApiExample('Usuario o contraseña incorrectos', value={'error': 'Usuario o contraseña incorrectos.'},
+                           response_only=True, status_codes=['401']),
+        ],
+    )
     def post(self, request):
         if not isinstance(request.data, dict):
             return error_respuesta('Envía un objeto JSON con username y password.', 400)
@@ -123,25 +160,108 @@ class LoginApiView(APIView):
         if usuario is None:
             return error_respuesta('Usuario o contraseña incorrectos.', 401)
 
-        if not usuario.is_staff:
-            return error_respuesta('Solo los administradores pueden usar la API.', 403)
-
-        # El token se crea una sola vez y queda guardado en la base de datos (tabla authtoken_token)
-        token, _ = Token.objects.get_or_create(user=usuario)
+        sesion, access, refresh = crear_sesion(usuario, request, 'api')
         return Response({
-            'mensaje': 'Inicio de sesión correcto.',
+            'access': access,
+            'refresh': refresh,
+            'tipo': 'Bearer',
+            'access_expira_en': int(api_settings.ACCESS_TOKEN_LIFETIME.total_seconds()),
+            'refresh_expira_en': _segundos_restantes(sesion),
             'usuario': usuario.username,
-            'token': token.key,
+            'es_admin': usuario.is_staff,
+        })
+
+
+class TokenRefrescarApiView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        tags=['Autenticación'], summary='Renovar el access token con el refresh token',
+        description='Cuando el access token vence, se envía el refresh token y se recibe un access token nuevo. '
+                    'Falla si el refresh token es inválido, venció o la sesión fue revocada.',
+        request=RefreshSolicitudSerializer,
+        responses={200: AccessSerializer, 400: ErrorSerializer, 401: ErrorSerializer},
+    )
+    def post(self, request):
+        if not isinstance(request.data, dict) or not request.data.get('refresh'):
+            return error_respuesta('Debes enviar el refresh token en el campo refresh.', 400)
+        try:
+            sesion, access = renovar_access(str(request.data['refresh']))
+        except ErrorJWT as e:
+            return error_respuesta(e.mensaje, 401, codigo=e.codigo)
+        return Response({
+            'access': access,
+            'access_expira_en': int(api_settings.ACCESS_TOKEN_LIFETIME.total_seconds()),
+        })
+
+
+class TokenVerificarApiView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(
+        tags=['Autenticación'], summary='Verificar si un token es válido',
+        description='Comprueba firma, vencimiento, tipo y que la sesión siga activa (no revocada ni expirada).',
+        request=VerificarSolicitudSerializer,
+        responses={200: VerificarRespuestaSerializer, 400: ErrorSerializer, 401: ErrorSerializer},
+    )
+    def post(self, request):
+        if not isinstance(request.data, dict) or not request.data.get('token'):
+            return error_respuesta('Debes enviar el token en el campo token.', 400)
+        try:
+            tipo, datos, sesion = validar_cualquiera(str(request.data['token']))
+        except ErrorJWT as e:
+            return error_respuesta(e.mensaje, 401, codigo=e.codigo)
+        from datetime import datetime, timezone as tz
+        return Response({
+            'valido': True,
+            'tipo': tipo,
+            'usuario': sesion.usuario.username,
+            'expira': datetime.fromtimestamp(datos['exp'], tz=tz.utc).isoformat(),
         })
 
 
 class LogoutApiView(APIView):
-    """Elimina el token del usuario (queda inválido)."""
     permission_classes = [IsAuthenticated]
 
+    @extend_schema(
+        tags=['Autenticación'], summary='Cerrar sesión (revocar)',
+        description='Revoca la sesión del access token enviado. Desde ese momento el access y el refresh '
+                    'de esa sesión dejan de servir.',
+        request=None,
+        responses={200: MensajeSerializer, 401: ErrorSerializer},
+    )
     def post(self, request):
-        request.auth.delete()
-        return Response({'mensaje': 'Sesión cerrada. El token fue eliminado.'})
+        request.auth.revocar('logout_api')
+        return Response({'mensaje': 'Sesión revocada. El access y el refresh token ya no sirven.'})
+
+
+class MiCuentaApiView(APIView):
+    permission_classes = [IsAuthenticated]          # administradores y clientes
+
+    @extend_schema(
+        tags=['Cuenta'], summary='Datos de la cuenta dueña del access token',
+        responses={200: MiCuentaSerializer, 401: ErrorSerializer},
+    )
+    def get(self, request):
+        usuario = request.user
+        datos = {
+            'usuario': usuario.username,
+            'nombre': usuario.first_name,
+            'apellido': usuario.last_name,
+            'correo': usuario.email,
+            'es_admin': usuario.is_staff,
+        }
+        cliente = getattr(usuario, 'cliente', None)
+        if cliente is not None:
+            datos.update({
+                'telefono': cliente.telefono,
+                'direccion': cliente.direccion,
+                'comuna': cliente.comuna,
+                'tarjeta': cliente.tarjeta_enmascarada,
+            })
+        return Response(datos)
 
 
 # ---------------------------------------------------------------------------
@@ -149,10 +269,24 @@ class LogoutApiView(APIView):
 # ---------------------------------------------------------------------------
 class ProductosApiView(APIView):
 
+    @extend_schema(
+        tags=['Productos'], summary='Listar productos',
+        responses={200: ProductoSalidaSerializer(many=True), 401: ErrorSerializer, 403: ErrorSerializer},
+    )
     def get(self, request):
         productos = Producto.objects.all().order_by('id')
         return Response([producto_a_dict(p, request) for p in productos])
 
+    @extend_schema(
+        tags=['Productos'], summary='Crear un producto',
+        description='Valida los datos con las mismas reglas del formulario web. Si son válidos, '
+                    'el producto se guarda en MySQL.',
+        request=ProductoEntradaSerializer,
+        responses={201: ProductoRespuestaSerializer, 400: ErrorValidacionSerializer,
+                   401: ErrorSerializer, 403: ErrorSerializer},
+        examples=[OpenApiExample('Solicitud', value={'nombre': 'Rosas rojas', 'tipo_flor': 'Rosa',
+                                                     'precio': 15000, 'stock': 10}, request_only=True)],
+    )
     def post(self, request):
         datos = obtener_datos(request)
         if datos is None:
@@ -178,12 +312,24 @@ class ProductosApiView(APIView):
 # ---------------------------------------------------------------------------
 class ProductoDetalleApiView(APIView):
 
+    @extend_schema(
+        tags=['Productos'], summary='Consultar un producto por ID',
+        responses={200: ProductoSalidaSerializer, 401: ErrorSerializer, 403: ErrorSerializer, 404: ErrorSerializer},
+    )
     def get(self, request, producto_id):
         producto = Producto.objects.filter(pk=producto_id).first()
         if producto is None:
             return no_existe(producto_id)
         return Response(producto_a_dict(producto, request))
 
+    @extend_schema(
+        tags=['Productos'], summary='Actualizar un producto por ID',
+        description='Reemplaza los datos del producto (nombre, precio y stock son obligatorios). '
+                    'Si no se envía `disponible`, se conserva el valor actual.',
+        request=ProductoEntradaSerializer,
+        responses={200: ProductoRespuestaSerializer, 400: ErrorValidacionSerializer,
+                   401: ErrorSerializer, 403: ErrorSerializer, 404: ErrorSerializer},
+    )
     def put(self, request, producto_id):
         producto = Producto.objects.filter(pk=producto_id).first()
         if producto is None:
@@ -204,6 +350,11 @@ class ProductoDetalleApiView(APIView):
         return Response({'mensaje': 'Producto actualizado correctamente.',
                          'producto': producto_a_dict(producto, request)})
 
+    @extend_schema(
+        tags=['Productos'], summary='Eliminar un producto por ID',
+        description='Elimina el producto de MySQL y su imagen del disco.',
+        responses={204: None, 401: ErrorSerializer, 403: ErrorSerializer, 404: ErrorSerializer},
+    )
     def delete(self, request, producto_id):
         producto = Producto.objects.filter(pk=producto_id).first()
         if producto is None:

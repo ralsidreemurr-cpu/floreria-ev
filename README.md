@@ -1,162 +1,183 @@
-# Florería Flowery — Django + MySQL + API REST con token (EVA03)
+# Florería Flowery — Django + MySQL + API REST con JWT (EVA04)
 
 ## 1. Despliegue paso a paso (Windows)
 
-1. **Instalar Python 3.12** (en CMD): `winget install Python.Python.3.12`. Al terminar, cerrar CMD y abrir uno nuevo.
-2. **Clonar el proyecto** dentro de una carpeta que tú crees: `git clone <URL_DE_TU_REPOSITORIO>`
+1. **Python 3.12** (en CMD): `winget install Python.Python.3.12`. Cerrar CMD y abrir uno nuevo.
+2. **Clonar el proyecto** en una carpeta: `git clone <URL_DEL_REPOSITORIO>`
 3. **Entrar a la carpeta del proyecto** (donde está `manage.py`): `cd ruta\del\proyecto\floreria`
-4. **Crear el entorno virtual con Python 3.12**: `py -3.12 -m venv venv`
-5. **Activarlo**: `venv\Scripts\activate`  (debe aparecer `(venv)` al inicio de la línea)
+4. **Crear el entorno virtual** (afuera o al lado del proyecto): `py -3.12 -m venv venv`
+5. **Activarlo**: `venv\Scripts\activate`  (debe aparecer `(venv)`)
 6. **Instalar las dependencias**: `pip install -r requirements.txt`
-7. **Asegurar las versiones** (ya vienen en requirements, solo si algo falla):
-   `python -m pip install Django==5.0.14 djangorestframework==3.15.2`
-8. **Levantar MySQL en XAMPP** (botón Start en MySQL) y **crear la base de datos** en phpMyAdmin o Workbench:
+7. **MySQL en XAMPP**: botón Start en MySQL, y crear la base de datos (phpMyAdmin → SQL):
    `CREATE DATABASE IF NOT EXISTS floreria_db CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;`
-   (usuario `root`, sin contraseña, `localhost:3306`; se cambia en `floreria/settings.py` si es distinto)
-9. **Migrar las tablas**: `python manage.py migrate`
-   Crea las tablas de la app, la de usuarios y la de tokens (`authtoken_token`). Se ven con `SHOW TABLES;`
-10. **Crear el usuario para iniciar sesión**: `python manage.py createsuperuser`
-11. **Levantar la app**: `python manage.py runserver`
+   (usuario `root`, sin contraseña, `localhost:3306`; se cambia en `floreria/settings.py`)
+8. **Crear las tablas**: `python manage.py migrate`  (aplica la `0004_sesion`: tabla `productos_sesion`)
+9. **Crear el administrador**: `python manage.py createsuperuser`
+10. **Levantar la app**: `python manage.py runserver`
 
-- Tienda pública: http://127.0.0.1:8000/
-- **Administrador** (botón Admin): http://127.0.0.1:8000/login/  →  panel http://127.0.0.1:8000/panel/
-- **Cliente**: http://127.0.0.1:8000/cliente/login/, crear cuenta http://127.0.0.1:8000/registro/, mi cuenta http://127.0.0.1:8000/cuenta/
+| Qué | Dirección |
+| --- | --- |
+| Tienda | http://127.0.0.1:8000/ |
+| Administrador (botón Admin) | http://127.0.0.1:8000/login/ → panel `/panel/` |
+| Sesiones activas (administrador) | http://127.0.0.1:8000/panel/sesiones/ |
+| Cliente | `/cliente/login/`, `/registro/`, `/cuenta/` |
+| **Swagger** | http://127.0.0.1:8000/api/docs/ |
+| Redoc / esquema OpenAPI | `/api/redoc/` · `/api/schema/` |
 
-Pruebas automáticas (login, token, validaciones y los 4 métodos de la API): `python manage.py test`
+Pruebas automáticas (109): `python manage.py test`
+Pruebas de la API en Postman: ver la sección 6.
 
-## 2. Cómo funciona el login y el token
+---
 
-**El token se guarda en la base de datos y nunca se guarda en el navegador.**
+## 2. Autenticación con JWT
 
-1. En `/login/` el usuario escribe su usuario y contraseña en un formulario normal (con protección CSRF).
-2. El servidor revisa las credenciales. Si son incorrectas, muestra el error en la misma página.
-3. Si son correctas, Django abre la **sesión** (cookie `sessionid`, marcada `HttpOnly`: JavaScript no puede leerla)
-   y **genera el token, que queda guardado en la tabla `authtoken_token` de MySQL**. El token no se envía a la página:
-   en F12 → Application, *Session Storage* y *Local Storage* quedan vacíos y no aparece en el HTML.
-4. Las vistas del panel (`/panel/`, `/crear/`, `/editar/..`, `/eliminar/..`) usan `@login_required`:
-   sin sesión redirigen a `/login/`.
-5. **Cerrar sesión** (`/logout/`) cierra la sesión y **elimina el token** de la base de datos.
+Se usan **dos tokens**, ambos JWT firmados (librería `djangorestframework-simplejwt`):
 
-**La API (Postman, curl u otra aplicación)** no usa la sesión: obtiene el token con `POST /api/login/`
-(usuario y contraseña en JSON) y lo envía en cada petición con el encabezado
-
-```
-Authorization: Token <tu_token>
-```
-
-- Sin encabezado → `401` "Falta el token..."
-- Token falso o eliminado → `401` "Token inválido..."
-
-Para mostrar que el token está en la base de datos: `SELECT * FROM authtoken_token;`
-
-## 2.1 Dos entradas separadas: administrador y cliente
-
-| | Administrador | Cliente |
+| Token | Duración | Para qué sirve |
 | --- | --- | --- |
-| **Entrada** | Botón **Admin** → `/login/` | **Iniciar sesión** / **Crear cuenta** → `/cliente/login/`, `/registro/` |
-| **Cómo se crea** | `python manage.py createsuperuser` | Formulario de `/registro/` |
-| **Qué puede hacer** | Panel: crear, editar y eliminar productos. API con token | **Comprar** y editar su cuenta en `/cuenta/` |
-| **No puede** | Comprar | Entrar al panel, modificar productos ni usar la API (403) |
+| **Access token** | 15 minutos | Autoriza cada solicitud. Se envía como `Authorization: Bearer <access>` |
+| **Refresh token** | 7 días (lo que dura la sesión) | Solo sirve para pedir un access token nuevo |
 
-Cada cuenta solo entra por su puerta: un cliente que intenta entrar por `/login/` recibe "solo para administradores",
-y un administrador que entra por `/cliente/login/` recibe un aviso. Se revisa `is_staff` en el servidor
-(`@solo_staff` en el panel y `IsAdminUser` en la API).
+Cada token lleva dentro el campo `sid`: el identificador de su **sesión** en la base de datos.
+Si la sesión se revoca o vence, **todos sus tokens dejan de servir** (web y API).
 
-**Comprar exige sesión de cliente.** Sin sesión, el producto muestra "Inicia sesión para comprar". Al comprar se
-descuenta el stock y el mensaje de confirmación incluye la dirección de despacho de la cuenta.
+### Endpoints de autenticación
 
-**Datos de la cuenta:** usuario, nombre, apellido, correo, contraseña, teléfono, dirección, comuna y, de forma
-opcional, una tarjeta. Cada dato se valida (largo, formato, letras repetidas, correo y usuario únicos,
-contraseña segura con los validadores de Django). Las contraseñas se guardan con hash, nunca en texto plano.
+| Método | URL | Qué hace |
+| --- | --- | --- |
+| POST | `/api/token/` | Usuario + contraseña → access + refresh. Registra la sesión |
+| POST | `/api/token/refresh/` | Refresh token → access token nuevo |
+| POST | `/api/token/verify/` | Indica si un token es válido (firma, vencimiento, tipo, sesión activa) |
+| POST | `/api/logout/` | **Revoca** la sesión del access token enviado |
+| GET | `/api/mi-cuenta/` | Datos del dueño del token (administrador o cliente) |
 
-**La tarjeta y la seguridad.** Guardar el número completo de una tarjeta en la base de datos es una mala práctica
-(si la base se filtra, se filtran las tarjetas) y la norma PCI-DSS lo prohíbe. Por eso:
-- Se valida el número con el algoritmo de Luhn, la marca (Visa, Mastercard, Amex), el titular y el vencimiento.
-- **Solo se guardan** la marca, los **últimos 4 dígitos**, el titular y el vencimiento (ej. `**** **** **** 1111`).
-- El número completo **no se guarda**, y **nunca se pide el CVV**.
-- El número no vuelve a escribirse en la página aunque el formulario tenga errores.
-- Para exigir la tarjeta en el registro: `TARJETA_OBLIGATORIA = True` en `productos/forms.py`.
+### Errores de token (siempre 401, con un código)
 
-Para pruebas usa números de prueba oficiales, por ejemplo Visa `4111 1111 1111 1111` o Mastercard
-`5555 5555 5555 4444`, con un vencimiento futuro (ej. `12/35`). No uses tarjetas reales.
+| Código | Cuándo ocurre |
+| --- | --- |
+| `token_ausente` | No se envió el encabezado Authorization |
+| `formato_invalido` | El encabezado no es `Bearer <token>` |
+| `token_invalido` | Token mal formado, alterado o con firma falsa |
+| `token_vencido` | El token expiró (si es un access: renovar con el refresh) |
+| `token_tipo_incorrecto` | Se usó un refresh como access, o al revés |
+| `sesion_invalida` / `sesion_revocada` / `sesion_expirada` | La sesión del token no existe, fue cerrada/revocada o venció |
+| `usuario_inactivo` | La cuenta fue desactivada |
 
-## 3. API REST de productos (todo en JSON)
+Un token válido de una cuenta que **no es administrador** recibe `403 sin_permiso` en los endpoints de productos.
 
-| Método | URL | Qué hace | Respuestas |
+**Para demostrar un token vencido**, arrancar el servidor con un access de 20 segundos:
+```
+set FLOWERY_ACCESS_SEGUNDOS=20
+python manage.py runserver
+```
+Hacer login, esperar 20 s, y la API responde `401 token_vencido`; con `/api/token/refresh/` se obtiene uno nuevo.
+
+---
+
+## 3. Sesiones y cookies persistentes (web)
+
+Al iniciar sesión en la web (administrador o cliente):
+1. Se **registra una fila en la tabla `productos_sesion`** (usuario, origen web/API, IP, navegador, inicio,
+   expiración, último acceso, identificadores `jti` del refresh y del access, estado de revocación).
+2. Se entregan el access y el refresh token en **cookies persistentes** (`flowery_access` 15 min,
+   `flowery_refresh` 7 días), marcadas **HttpOnly** (JavaScript no puede leerlas), `SameSite=Lax`.
+   No se usa `sessionStorage` ni `localStorage`.
+
+**La sesión sobrevive al cerrar la pestaña o el navegador** mientras no expire ni sea revocada: si al volver
+el access ya venció, el servidor usa el refresh token para renovarlo solo (sin pedir login otra vez).
+
+**Cerrar y revocar**
+- *Cerrar sesión* (botón del panel o de Mi cuenta): marca la sesión como revocada en la BD y borra las cookies.
+  Aunque alguien hubiera copiado las cookies, ya no sirven.
+- *Revocar* (panel → **Sesiones**): el administrador ve todas las sesiones (web y API) y puede revocar cualquiera;
+  los tokens de esa sesión mueren al instante.
+
+## 4. Decorador personalizado `@sesion_requerida`
+
+Está en `productos/decoradores.py`. Protege las vistas HTML y **comprueba la sesión antes de ejecutar la vista**:
+cookies JWT válidas **y** fila activa en `productos_sesion` (no revocada ni vencida). Si no hay sesión válida,
+no deja pasar: muestra un aviso y redirige al login recordando la página pedida (`?next=`).
+
+```python
+@sesion_requerida(solo_admin=True)                  # panel, CRUD y sesiones: solo administradores
+@sesion_requerida(login_url='login_cliente')        # Mi cuenta y comprar: clientes
+```
+
+Usa `functools.wraps`, por lo que conserva el nombre de la vista. `middleware.py` además deja al usuario en
+`request.user` para que las plantillas muestren los accesos correctos.
+
+---
+
+## 5. API REST de productos
+
+Todas las respuestas son JSON. Requieren `Authorization: Bearer <access>` de un **administrador**.
+
+| Método | URL | Función | Códigos |
 | --- | --- | --- | --- |
-| POST | `/api/login/` | Entrega el token | 200, 400, 401 |
-| POST | `/api/logout/` | Elimina el token | 200, 401 |
-| GET | `/api/productos/` | Lista los productos | 200 |
-| GET | `/api/productos/<id>/` | Consulta uno por ID | 200, 404 |
-| POST | `/api/productos/` | Crea un producto | 201, 400 |
-| PUT | `/api/productos/<id>/` | Actualiza un producto | 200, 400, 404 |
-| DELETE | `/api/productos/<id>/` | Elimina un producto | 204, 404 |
+| GET | `/api/productos/` | Listar productos | 200, 401, 403 |
+| GET | `/api/productos/<id>/` | Consultar por ID | 200, 401, 403, 404 |
+| POST | `/api/productos/` | Crear | 201, 400, 401, 403 |
+| PUT | `/api/productos/<id>/` | Actualizar | 200, 400, 401, 403, 404 |
+| DELETE | `/api/productos/<id>/` | Eliminar | 204, 401, 403, 404 |
 
-Campos de un producto: `nombre` (obligatorio, 3-60), `descripcion` (hasta 300), `tipo_flor` (3-30, solo letras),
-`precio` (obligatorio, mayor que 0), `stock` (obligatorio, entero de 0 a 10.000), `disponible` (true/false).
-La API usa **las mismas validaciones** que los formularios de la web (`ProductoForm`), por eso un dato
-inválido nunca se guarda. Los errores se devuelven así:
+Los datos se validan con las mismas reglas del formulario web (`ProductoForm`): nombre único de 3 a 60 caracteres sin letras
+repetidas en exceso, tipo de flor solo letras (3 a 30), precio mayor que 0, stock entero de 0 a 10.000, descripción hasta 300.
+Errores de datos: `400 {"error": "Datos inválidos.", "errores": {"campo": ["..."]}}`.
 
-```json
-{"error": "Datos inválidos.", "errores": {"precio": ["El precio debe ser mayor que cero."]}}
+## 6. Swagger y Postman
+
+**Swagger** (`/api/docs/`, generado con `drf-spectacular`; funciona sin internet): documenta cada endpoint con método, ruta,
+parámetros, cuerpo de la solicitud, respuestas y códigos HTTP. Para probar los endpoints protegidos:
+1. En `POST /api/token/` → *Try it out* → *Execute* y copiar el `access`.
+2. Botón **Authorize** → pegar el access (solo el código, sin la palabra Bearer).
+3. Probar los endpoints; cuando venza, renovar con `/api/token/refresh/`.
+
+**Postman** (carpeta `postman/`):
+1. Importar `Floreria_EVA04.postman_collection.json` y `Floreria_EVA04.postman_environment.json`.
+2. Elegir el entorno *Florería Flowery (local)* y escribir en él `username` y `password` del administrador
+   (y `cliente_user` / `cliente_pass` de un cliente creado en `/registro/`, para el caso 403).
+3. Ejecutar por orden (o con *Run collection*): **1. Autenticación** (guarda access y refresh solos),
+   **2. Productos** (GET, POST, PUT, DELETE), **3. Casos de error**, **4. Cerrar sesión**.
+   25 solicitudes con 40 verificaciones automáticas (`pm.test`).
+
+---
+
+## 7. Cuentas de cliente
+
+- **Administrador**: botón Admin → `/login/`. Se crea con `createsuperuser`. Panel, sesiones y API.
+- **Cliente**: `/registro/` y `/cliente/login/`. Compra y administra su cuenta en `/cuenta/`. No puede entrar al panel ni modificar productos.
+- Comprar exige sesión de cliente (tope de 90 unidades por compra; descuenta el stock de forma segura con `transaction.atomic()`).
+- **Tarjeta:** se valida (Luhn, marca, titular, vencimiento) pero **solo se guardan marca, últimos 4 dígitos, titular y vencimiento**.
+  El número completo no se guarda y nunca se pide el CVV. Para pruebas: Visa `4111 1111 1111 1111`, vencimiento `12/35`.
+
+## 8. Archivos importantes
+
+| Archivo | Contenido |
+| --- | --- |
+| `productos/models.py` | `Producto`, `Cliente`, **`Sesion`** |
+| `productos/autenticacion.py` | Emisión y validación de JWT, renovación, cookies, autenticación de la API |
+| `productos/decoradores.py` | `@sesion_requerida` |
+| `productos/middleware.py` | Usuario de la sesión en `request.user` y manejo de cookies |
+| `productos/api.py` | Endpoints de la API (JWT y productos) |
+| `productos/documentacion.py`, `schema.py` | Serializadores y esquema JWT para Swagger |
+| `productos/views.py` | Vistas web: logins, registro, cuenta, panel, sesiones |
+| `productos/tests.py` | 109 pruebas automáticas |
+| `postman/` | Colección y entorno de Postman |
+
+## 9. Git: ramas, commits y Merge
+
+Cada integrante trabaja en su rama con commits que describan lo que hizo realmente:
 ```
-
-### Ejemplos con curl (Windows, cmd)
-
-```
-curl -X POST http://127.0.0.1:8000/api/login/ -H "Content-Type: application/json" -d "{\"username\":\"admin\",\"password\":\"TU_CLAVE\"}"
-
-curl http://127.0.0.1:8000/api/productos/ -H "Authorization: Token TU_TOKEN"
-
-curl http://127.0.0.1:8000/api/productos/1/ -H "Authorization: Token TU_TOKEN"
-
-curl -X POST http://127.0.0.1:8000/api/productos/ -H "Authorization: Token TU_TOKEN" -H "Content-Type: application/json" -d "{\"nombre\":\"Rosas rojas\",\"tipo_flor\":\"Rosa\",\"precio\":15000,\"stock\":10}"
-
-curl -X PUT http://127.0.0.1:8000/api/productos/1/ -H "Authorization: Token TU_TOKEN" -H "Content-Type: application/json" -d "{\"nombre\":\"Rosas rojas\",\"tipo_flor\":\"Rosa\",\"precio\":16000,\"stock\":8}"
-
-curl -X DELETE http://127.0.0.1:8000/api/productos/1/ -H "Authorization: Token TU_TOKEN"
-```
-
-Casos de error para mostrar: la misma petición sin el encabezado (401), con un token inventado (401),
-un ID que no existe (404), un precio de `-5` o un nombre `"Rrrrosas"` (400).
-También sirve Postman o Thunder Client con los mismos datos.
-
-## 4. Archivos nuevos o modificados en esta evaluación
-
-- `productos/models.py` — modelo `Cliente` (datos de la cuenta y últimos 4 dígitos de la tarjeta).
-- `productos/forms.py` — validaciones de registro, perfil y tarjeta (`RegistroForm`, `PerfilForm`, `TarjetaForm`).
-- `productos/templates/productos/registro.html` y `cuenta.html` — crear cuenta y "Mi cuenta".
-- `productos/api.py` — vistas de la API (login, logout, productos) y mensajes de error en español.
-- `productos/views.py` — `@login_required` en el panel y el CRUD; vistas `login_pagina` y `cerrar_sesion`.
-- `productos/urls.py` — rutas de login, logout y `/api/...`.
-- `productos/templates/productos/login.html` — pantalla de inicio de sesión (formulario del servidor, sin JavaScript).
-- `productos/templates/productos/panel_admin.html` — botón "Cerrar sesión".
-- `floreria/settings.py` — `rest_framework`, `authtoken`, configuración de la API y `LOGIN_URL`.
-- `productos/tests.py` — pruebas automáticas.
-- `requirements.txt` — se agrega `djangorestframework`.
-
-La página pública y la compra siguen funcionando sin iniciar sesión.
-
-## 5. Git: ramas por integrante y Merge
-
-Cada integrante trabaja en su rama, con commits descriptivos de lo que hizo realmente:
-
-```
-git checkout -b rama-integrante1
+git checkout -b rama-integrante
 git add .
-git commit -m "Agrega login con token y cierre de sesión"
-git push -u origin rama-integrante1
-```
+git commit -m "Descripción de lo que se hizo"
+git push -u origin rama-integrante
 
-Para integrar (en la rama principal):
-
-```
-git checkout main
+git checkout master
 git pull
 git merge rama-integrante1
 git merge rama-integrante2
-git push origin main
+git push origin master
 ```
-
-Si hay conflicto, Git marca el archivo con `<<<<<<<`, `=======` y `>>>>>>>`: se edita dejando
-el código correcto de ambos lados, luego `git add archivo` y `git commit`.
+Si hay conflicto, Git marca el archivo con `<<<<<<<`, `=======` y `>>>>>>>`: se deja el código correcto de ambos lados,
+luego `git add archivo` y `git commit`.
