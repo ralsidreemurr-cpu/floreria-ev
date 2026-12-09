@@ -113,6 +113,8 @@ class ProductoForm(forms.ModelForm):
     def clean_descripcion(self):
         descripcion = limpiar_espacios(self.cleaned_data.get('descripcion'))
         if descripcion:
+            if '<' in descripcion or '>' in descripcion:
+                raise forms.ValidationError('La descripción no puede contener los caracteres < o > (no se permite HTML).')
             if len(descripcion) > DESCRIPCION_MAX:
                 raise forms.ValidationError(f'La descripción no puede superar los {DESCRIPCION_MAX} caracteres.')
             validar_repetidas(descripcion, 'Descripción')

@@ -24,7 +24,7 @@
 | **Swagger** | http://127.0.0.1:8000/api/docs/ |
 | Redoc / esquema OpenAPI | `/api/redoc/` · `/api/schema/` |
 
-Pruebas automáticas (109): `python manage.py test`
+Pruebas automáticas (127): `python manage.py test`
 Pruebas de la API en Postman: ver la sección 6.
 
 ---
@@ -136,9 +136,28 @@ parámetros, cuerpo de la solicitud, respuestas y códigos HTTP. Para probar los
 1. Importar `Floreria_EVA04.postman_collection.json` y `Floreria_EVA04.postman_environment.json`.
 2. Elegir el entorno *Florería Flowery (local)* y escribir en él `username` y `password` del administrador
    (y `cliente_user` / `cliente_pass` de un cliente creado en `/registro/`, para el caso 403).
-3. Ejecutar por orden (o con *Run collection*): **1. Autenticación** (guarda access y refresh solos),
-   **2. Productos** (GET, POST, PUT, DELETE), **3. Casos de error**, **4. Cerrar sesión**.
-   25 solicitudes con 40 verificaciones automáticas (`pm.test`).
+3. Ejecutar por orden (o con *Run collection*):
+   1. **Autenticación**: login, verificar, renovar y mi cuenta (guarda access y refresh solos).
+   2. **Productos**: GET (lista y por ID), POST, PUT, DELETE.
+   3. **Casos de error**: sin token, token inválido, clave incorrecta, datos inválidos, 404 y token de cliente (403).
+   4. **Seguridad**: sin autorización (POST, PUT, DELETE, mi-cuenta y logout sin token), token manipulado, datos incompletos
+      (cuerpo vacío, sin precio, sin stock, PUT parcial, JSON mal formado) e inyecciones (SQL en login, nombre, tipo de flor,
+      URL y encabezado; XSS; campos extra como `id` o `is_staff`).
+   5. **Cerrar sesión**: revoca la sesión y comprueba que access y refresh dejan de servir.
+
+   **53 solicitudes con 88 verificaciones automáticas** (`pm.test`).
+
+## Seguridad
+
+- **Inyección SQL:** todas las consultas usan el ORM de Django (consultas parametrizadas); no hay SQL escrito a mano. Además los campos
+  de texto se validan: nombre y tipo de flor rechazan símbolos como `'`, `;` o `--`.
+- **XSS:** las plantillas escapan el HTML automáticamente y la descripción no acepta `<` ni `>`.
+- **JWT manipulado o falsificado:** solo se acepta HS256 con la clave del servidor; un token con otro algoritmo (`none`), con el contenido
+  modificado o con firma falsa responde `401 token_invalido`.
+- **Inyección de campos:** la API solo toma los campos permitidos; `id`, `creado`, `is_staff` o `is_superuser` enviados en el cuerpo se ignoran.
+  El registro tampoco puede crear administradores.
+- **Sin autorización:** ningún método de la API (GET, POST, PUT, DELETE) funciona sin access token, y un cliente recibe 403 en productos.
+- **Datos incompletos:** responden `400` con el detalle de cada campo faltante y no se guarda nada.
 
 ---
 
@@ -161,7 +180,7 @@ parámetros, cuerpo de la solicitud, respuestas y códigos HTTP. Para probar los
 | `productos/api.py` | Endpoints de la API (JWT y productos) |
 | `productos/documentacion.py`, `schema.py` | Serializadores y esquema JWT para Swagger |
 | `productos/views.py` | Vistas web: logins, registro, cuenta, panel, sesiones |
-| `productos/tests.py` | 109 pruebas automáticas |
+| `productos/tests.py` | 127 pruebas automáticas |
 | `postman/` | Colección y entorno de Postman |
 
 ## 9. Git: ramas, commits y Merge

@@ -2,6 +2,7 @@
 Pruebas automáticas: JWT, sesiones, decorador, API REST, Swagger, validaciones y cuentas.
 Se ejecutan con:  python manage.py test
 """
+import json
 import time
 import uuid
 from datetime import timedelta
@@ -444,6 +445,166 @@ class SesionWebTests(BaseApiTest):
         self.assertRedirects(r, '/', fetch_redirect_response=False)
         self.sesion_api.refresh_from_db()
         self.assertFalse(self.sesion_api.revocada)
+
+
+
+# ===========================================================================
+# SEGURIDAD: sin autorización, datos incompletos e inyecciones
+# ===========================================================================
+class SeguridadTests(BaseApiTest):
+    def total_productos(self):
+        return Producto.objects.count()
+
+    # ---- inyección SQL
+    def test_inyeccion_sql_en_el_login_de_la_api_no_entrega_tokens(self):
+        intentos = [("admin' OR '1'='1", "x' OR '1'='1"), ("admin'--", 'x'), ("' OR 1=1 --", "' OR 1=1 --"),
+                    ('admin"; DROP TABLE auth_user; --', 'x')]
+        sesiones = Sesion.objects.count()
+        for usuario, clave in intentos:
+            r = self.anonimo.post('/api/token/', {'username': usuario, 'password': clave}, format='json')
+            self.assertEqual(r.status_code, 401, usuario)
+            self.assertNotIn('access', r.json())
+        self.assertEqual(Sesion.objects.count(), sesiones)
+        self.assertTrue(User.objects.filter(username='admin').exists())
+
+    def test_inyeccion_sql_en_el_login_web_no_inicia_sesion(self):
+        for usuario in ["admin' OR '1'='1", "admin'--", "' OR 1=1 --"]:
+            r = self.client.post('/login/', {'username': usuario, 'password': "' OR '1'='1"})
+            self.assertContains(r, 'Usuario o contraseña incorrectos.')
+        self.assertNotIn(COOKIE_ACCESS, self.client.cookies)
+        self.assertEqual(self.client.get('/panel/').status_code, 302)
+
+    def test_inyeccion_sql_en_los_campos_del_producto_se_rechaza_y_la_tabla_sigue_intacta(self):
+        Producto.objects.create(nombre='Lirios', precio=100, stock=1)
+        antes = self.total_productos()
+        maliciosos = {
+            'nombre': "Rosas'; DROP TABLE productos_producto; --",
+            'tipo_flor': "' UNION SELECT * FROM auth_user --",
+        }
+        for campo, valor in maliciosos.items():
+            r = self.api.post('/api/productos/', {**VALIDO, campo: valor}, format='json')
+            self.assertEqual(r.status_code, 400, campo)
+            self.assertIn(campo, r.json()['errores'])
+        self.assertEqual(self.total_productos(), antes)
+        self.assertEqual(self.api.get('/api/productos/').status_code, 200)          # la tabla existe y responde
+
+    def test_inyeccion_sql_en_la_url_da_404(self):
+        for ruta in ['/api/productos/1%20OR%201=1/', "/api/productos/1;DROP%20TABLE%20x/", '/api/productos/abc/']:
+            self.assertEqual(self.api.get(ruta).status_code, 404, ruta)
+
+    # ---- XSS
+    def test_xss_en_los_campos_del_producto_se_rechaza(self):
+        for campo, valor in [('nombre', "<script>alert('XSS')</script>"),
+                             ('descripcion', "<script>alert(1)</script>"),
+                             ('descripcion', '<img src=x onerror=alert(1)>'),
+                             ('tipo_flor', '<b>Rosa</b>')]:
+            r = self.api.post('/api/productos/', {**VALIDO, campo: valor}, format='json')
+            self.assertEqual(r.status_code, 400, f'{campo}: {valor}')
+        self.assertEqual(self.total_productos(), 0)
+
+    def test_xss_en_el_formulario_web_tambien_se_rechaza(self):
+        self.entrar_web()
+        r = self.client.post('/crear/', {'nombre': 'Rosas', 'descripcion': '<script>alert(1)</script>',
+                                         'tipo_flor': 'Rosa', 'precio': '100', 'stock': '1', 'disponible': 'on'})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.total_productos(), 0)
+
+    def test_si_un_texto_con_html_llegara_a_la_base_se_muestra_escapado(self):
+        Producto.objects.create(nombre='Rosas', descripcion='<script>alert(1)</script>', precio=100, stock=1)
+        r = self.client.get('/')
+        self.assertNotContains(r, '<script>alert(1)</script>')
+        self.assertContains(r, '&lt;script&gt;alert(1)&lt;/script&gt;')
+
+    def test_inyeccion_en_el_registro_de_clientes(self):
+        r = self.client.post('/registro/', {**REGISTRO, 'first_name': '<script>x</script>', 'direccion': "Calle 1'; DROP TABLE x;--"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(User.objects.filter(username='maria.flores').count(), 0)
+
+    # ---- JWT manipulado
+    def test_token_con_algoritmo_none_se_rechaza(self):
+        import base64
+        b64 = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b'=').decode()
+        falso = '.'.join([b64({'alg': 'none', 'typ': 'JWT'}),
+                          b64({'token_type': 'access', 'user_id': self.usuario.id, 'exp': 9999999999,
+                               'jti': 'x', 'sid': str(self.sesion_api.sid)}), ''])
+        r = self.bearer(falso).get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_invalido'))
+
+    def test_token_con_el_payload_modificado_se_rechaza(self):
+        encabezado, carga, firma = self.access.split('.')
+        import base64
+        datos = json.loads(base64.urlsafe_b64decode(carga + '=' * (-len(carga) % 4)))
+        datos['user_id'] = 999
+        nueva = base64.urlsafe_b64encode(json.dumps(datos).encode()).rstrip(b'=').decode()
+        r = self.bearer(f'{encabezado}.{nueva}.{firma}').get('/api/productos/')
+        self.assertEqual((r.status_code, r.json()['codigo']), (401, 'token_invalido'))
+
+    def test_encabezado_authorization_con_inyeccion_se_rechaza(self):
+        for valor in ["' OR '1'='1' --", '"; DROP TABLE productos_sesion; --', '<script>alert(1)</script>']:
+            r = self.bearer(valor).get('/api/productos/')
+            self.assertEqual(r.status_code, 401, valor)
+        self.assertTrue(Sesion.objects.exists())
+
+    # ---- inyección de campos (mass assignment) y escalada de privilegios
+    def test_campos_extra_no_se_pueden_inyectar(self):
+        r = self.api.post('/api/productos/', {**VALIDO, 'id': 999999, 'creado': '2000-01-01T00:00:00',
+                                              'is_staff': True, 'is_superuser': True}, format='json')
+        self.assertEqual(r.status_code, 201)
+        self.assertNotEqual(r.json()['producto']['id'], 999999)
+        self.assertFalse(Producto.objects.filter(id=999999).exists())
+        self.assertFalse(User.objects.filter(is_superuser=True).exists())
+
+    def test_registro_no_permite_crear_administradores(self):
+        self.client.post('/registro/', {**REGISTRO, 'is_staff': 'on', 'is_superuser': 'on'})
+        u = User.objects.get(username='maria.flores')
+        self.assertFalse(u.is_staff or u.is_superuser)
+
+    # ---- sin autorización: todos los métodos
+    def test_ningun_metodo_funciona_sin_autorizacion_y_no_cambia_nada(self):
+        p = Producto.objects.create(nombre='Lirios', precio=100, stock=1)
+        casos = [('post', '/api/productos/', VALIDO), ('put', f'/api/productos/{p.id}/', VALIDO),
+                 ('delete', f'/api/productos/{p.id}/', None), ('get', '/api/productos/', None),
+                 ('get', f'/api/productos/{p.id}/', None), ('get', '/api/mi-cuenta/', None),
+                 ('post', '/api/logout/', None)]
+        for metodo, url, cuerpo in casos:
+            r = getattr(self.anonimo, metodo)(url, cuerpo, format='json') if cuerpo else getattr(self.anonimo, metodo)(url)
+            self.assertEqual(r.status_code, 401, f'{metodo.upper()} {url}')
+        p.refresh_from_db()
+        self.assertEqual((p.nombre, self.total_productos()), ('Lirios', 1))
+
+    # ---- datos incompletos
+    def test_post_con_datos_incompletos_responde_400_con_el_detalle(self):
+        casos = {
+            'cuerpo vacío': ({}, {'nombre', 'precio', 'stock'}),
+            'sin nombre': ({k: v for k, v in VALIDO.items() if k != 'nombre'}, {'nombre'}),
+            'sin precio': ({k: v for k, v in VALIDO.items() if k != 'precio'}, {'precio'}),
+            'sin stock': ({k: v for k, v in VALIDO.items() if k != 'stock'}, {'stock'}),
+            'campos en blanco': ({**VALIDO, 'nombre': '   ', 'precio': '', 'stock': ''}, {'nombre', 'precio', 'stock'}),
+            'valores nulos': ({**VALIDO, 'nombre': None, 'precio': None, 'stock': None}, {'nombre', 'precio', 'stock'}),
+        }
+        for nombre, (cuerpo, esperados) in casos.items():
+            r = self.api.post('/api/productos/', cuerpo, format='json')
+            self.assertEqual(r.status_code, 400, nombre)
+            self.assertTrue(esperados <= set(r.json()['errores']), f'{nombre}: {r.json()}')
+        self.assertEqual(self.total_productos(), 0)
+
+    def test_put_incompleto_responde_400_y_no_modifica(self):
+        p = Producto.objects.create(nombre='Lirios', precio=100, stock=1)
+        r = self.api.put(f'/api/productos/{p.id}/', {'nombre': 'Solo nombre'}, format='json')
+        self.assertEqual(r.status_code, 400)
+        p.refresh_from_db()
+        self.assertEqual((p.nombre, p.stock), ('Lirios', 1))
+
+    def test_endpoints_de_token_con_datos_incompletos(self):
+        self.assertEqual(self.anonimo.post('/api/token/', {'username': 'admin'}, format='json').status_code, 400)
+        self.assertEqual(self.anonimo.post('/api/token/', {'password': CLAVE}, format='json').status_code, 400)
+        self.assertEqual(self.anonimo.post('/api/token/refresh/', {}, format='json').status_code, 400)
+        self.assertEqual(self.anonimo.post('/api/token/verify/', {}, format='json').status_code, 400)
+
+    def test_json_mal_formado_responde_400(self):
+        r = self.api.post('/api/productos/', '{ "nombre": ', content_type='application/json')
+        self.assertEqual(r.status_code, 400)
+        self.assertIn('JSON', r.json()['error'])
 
 
 # ===========================================================================
