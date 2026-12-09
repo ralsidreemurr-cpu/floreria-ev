@@ -3,6 +3,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Panel de Administración - Florería Flowery</title>
     <style>
         body {
@@ -81,6 +82,8 @@
         .barra-usuario form { display: inline; }
         .btn-salir { background: none; border: 1px solid #e57373; color: #e57373; border-radius: 4px; padding: 4px 12px; cursor: pointer; font-size: 13px; margin-left: 8px; }
         .btn-salir:hover { background: #e57373; color: #141420; }
+        .tabla-scroll { overflow-x: auto; }
+        .tabla-scroll table { min-width: 640px; }
     </style>
 </head>
 <body>
@@ -104,8 +107,10 @@
 
     <div class="acciones">
         <a href="{% url 'crear_producto' %}" class="boton">+ Nuevo producto</a>
+        <a href="{% url 'sesiones_admin' %}" class="boton">Sesiones</a>
     </div>
 
+    <div class="tabla-scroll">
     <table>
         <thead>
             <tr>
@@ -148,6 +153,7 @@
             {% endfor %}
         </tbody>
     </table>
+    </div>
 
     <a href="{% url 'inicio' %}" class="volver">← Volver a la página pública</a>
 </div>

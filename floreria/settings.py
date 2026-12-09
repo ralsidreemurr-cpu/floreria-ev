@@ -10,6 +10,8 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.0/ref/settings/
 """
 
+import os
+from datetime import timedelta
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -38,7 +40,8 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
-    'rest_framework.authtoken',
+    'drf_spectacular',
+    'drf_spectacular_sidecar',
     'productos',
 ]
 
@@ -48,6 +51,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'productos.middleware.SesionWebMiddleware',      # usuario de la sesión JWT (cookies)
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -133,13 +137,34 @@ MEDIA_ROOT = BASE_DIR / 'media'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-# Inicio de sesión: a dónde mandar a quien no ha iniciado sesión
+
+# =============================================================================
+# EVA04: JWT, sesiones, API y documentación
+# =============================================================================
+
+# Cookies de sesión: no se pueden leer desde JavaScript; Secure solo cuando no está en modo DEBUG
+COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
+
+# Inicio de sesión del administrador de Django (/admin/)
 LOGIN_URL = 'login_pagina'
 
-# API REST: todas las peticiones exigen token y responden en JSON
+# JWT (djangorestframework-simplejwt genera los tokens).
+#   Access token : corto, autoriza las solicitudes (15 minutos).
+#   Refresh token: largo, solo sirve para pedir un access nuevo. Define la duración de la sesión (7 días).
+# Para demostrar un token vencido: set FLOWERY_ACCESS_SEGUNDOS=20  (y luego runserver)
+SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': timedelta(seconds=int(os.environ.get('FLOWERY_ACCESS_SEGUNDOS', 15 * 60))),
+    'REFRESH_TOKEN_LIFETIME': timedelta(days=int(os.environ.get('FLOWERY_REFRESH_DIAS', 7))),
+    'ALGORITHM': 'HS256',
+    'SIGNING_KEY': SECRET_KEY,
+    'AUTH_HEADER_TYPES': ('Bearer',),
+}
+
+# API REST: todas las solicitudes exigen un access token de administrador y responden en JSON
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.TokenAuthentication',
+        'productos.autenticacion.SesionJWTAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAdminUser',
@@ -147,5 +172,33 @@ REST_FRAMEWORK = {
     'DEFAULT_RENDERER_CLASSES': [
         'rest_framework.renderers.JSONRenderer',
     ],
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'EXCEPTION_HANDLER': 'productos.api.manejar_errores',
+}
+
+# Swagger / OpenAPI (drf-spectacular). Los archivos de Swagger UI vienen en el paquete (sidecar):
+# funciona sin internet.
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'API Florería Flowery',
+    'DESCRIPTION': (
+        'API REST de la florería (Django + MySQL).\n\n'
+        '**Autenticación JWT.** 1) Inicia sesión en `POST /api/token/` con usuario y contraseña: '
+        'entrega un *access token* y un *refresh token*. 2) Presiona **Authorize** y pega el access token '
+        '(solo el código, sin la palabra Bearer). 3) Cuando el access token venza, pide uno nuevo en '
+        '`POST /api/token/refresh/` con el refresh token. 4) `POST /api/logout/` revoca la sesión.\n\n'
+        'Los endpoints de productos son solo para administradores.'
+    ),
+    'VERSION': '1.0.0',
+    'SERVE_INCLUDE_SCHEMA': False,
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.AllowAny'],
+    'SERVE_AUTHENTICATION': [],
+    'SWAGGER_UI_DIST': 'SIDECAR',
+    'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
+    'REDOC_DIST': 'SIDECAR',
+    'SWAGGER_UI_SETTINGS': {'persistAuthorization': True, 'displayRequestDuration': True},
+    'TAGS': [
+        {'name': 'Autenticación', 'description': 'JWT: access token, refresh token y sesiones'},
+        {'name': 'Productos', 'description': 'CRUD de productos (solo administradores)'},
+        {'name': 'Cuenta', 'description': 'Datos del dueño del token'},
+    ],
 }
